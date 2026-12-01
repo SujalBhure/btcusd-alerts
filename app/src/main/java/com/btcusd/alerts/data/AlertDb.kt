@@ -70,6 +70,8 @@ interface AlertDao {
     suspend fun getDeletedSyncIds(): List<String>
     @Query("INSERT OR REPLACE INTO deleted_alerts (syncId, deletedAtMs) VALUES (:syncId, :now)")
     suspend fun recordDeleted(syncId: String, now: Long)
+    @Query("DELETE FROM deleted_alerts WHERE syncId = :syncId")
+    suspend fun clearDeleted(syncId: String)
     @Query("UPDATE alerts SET active = :on, updatedAtMs = :now WHERE id = :id")
     suspend fun setActiveWithTime(id: Long, on: Boolean, now: Long)
     @Query("UPDATE alerts SET active = :on WHERE id = :id")

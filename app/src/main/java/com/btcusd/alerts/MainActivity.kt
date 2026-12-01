@@ -74,18 +74,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.btcusd.alerts.alarm.AlarmActivity
 import com.btcusd.alerts.alarm.RingtonePlayer
 import com.btcusd.alerts.alarm.SoundSettings
 import com.btcusd.alerts.data.Alert
+import com.btcusd.alerts.data.AlertBackup
 import com.btcusd.alerts.data.AlertDb
+import com.btcusd.alerts.data.BybitTradeSync
 import com.btcusd.alerts.data.Feed
 import com.btcusd.alerts.data.MARKETS
 import com.btcusd.alerts.data.Market
 import com.btcusd.alerts.data.PriceMonitorService
 import com.btcusd.alerts.data.SyncManager
+import com.btcusd.alerts.data.TradeProvider
 import com.btcusd.alerts.data.TriggerDetector
 import com.btcusd.alerts.data.UpdateChecker
 import com.btcusd.alerts.data.fmtPrice
@@ -137,6 +143,9 @@ private fun Home(db: AlertDb, resumeTick: Int) {
     var soundRefreshKey by remember { mutableIntStateOf(0) }
     var showTestRing by remember { mutableStateOf(false) }
     var showSyncSheet by remember { mutableStateOf(false) }
+    var showTradeApiSheet by remember { mutableStateOf(false) }
+    var tradeApiStatus by remember { mutableStateOf(BybitTradeSync.getStatus(ctx)) }
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
 
     // In-app update state
     var update by remember { mutableStateOf<UpdateChecker.Update?>(null) }
@@ -154,6 +163,30 @@ private fun Home(db: AlertDb, resumeTick: Int) {
     var askedPerms by remember { mutableStateOf(false) }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = AlertBackup.exportToUri(ctx, db, uri)
+                backupFeedback = res.fold(
+                    onSuccess = { count -> "✓ Exported $count alert(s) to backup file." },
+                    onFailure = { err -> "Export failed: ${err.message}" }
+                )
+            }
+        }
+    }
+
+    val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = AlertBackup.importFromUri(ctx, db, uri)
+                backupFeedback = res.fold(
+                    onSuccess = { count -> "✓ Restored $count alert(s) from backup." },
+                    onFailure = { err -> "Restore failed: ${err.message}" }
+                )
+            }
+        }
+    }
 
     var soundKeyToPick by remember { mutableStateOf<String?>(null) }
     val pickAudio = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -177,10 +210,14 @@ private fun Home(db: AlertDb, resumeTick: Int) {
             waitingInstallPerm = false
             UpdateChecker.launchInstaller(ctx, pendingApk)
         }
+        tradeApiStatus = BybitTradeSync.getStatus(ctx)
     }
 
     LaunchedEffect(Unit) {
-        scope.launch(Dispatchers.IO) { runCatching { db.dao().cleanupFiredOnce() } }
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.dao().cleanupFiredOnce() }
+            AlertBackup.saveInternalMirror(ctx, db)
+        }
         if (!UpdateChecker.snoozed(ctx)) {
             val res = UpdateChecker.checkForUpdate()
             if (res is UpdateChecker.CheckResult.Available) {
@@ -198,6 +235,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                 if (v > 0.0) m.id to v else null
             }.toMap()
             if (freshVwaps.isNotEmpty()) vwaps = freshVwaps
+            tradeApiStatus = BybitTradeSync.getStatus(ctx)
             delay(15_000)
         }
     }
@@ -213,15 +251,9 @@ private fun Home(db: AlertDb, resumeTick: Int) {
             ) {
                 Text("BTC Alerts", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { showPerms = true }, modifier = Modifier.size(38.dp)) {
-                        Icon(Icons.Default.Settings, contentDescription = "Permissions", tint = Color.White)
+                    IconButton(onClick = { backupFeedback = null; showPerms = true }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings & Permissions", tint = Color.White)
                     }
-                    Button(
-                        onClick = { showSyncSheet = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
-                        shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                    ) { Text("Sync", fontSize = 12.sp, maxLines = 1) }
                     Button(
                         onClick = {
                             RingtonePlayer.stop(ctx)
@@ -229,14 +261,52 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
                         shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) { Text("Sound", fontSize = 12.sp, maxLines = 1) }
                     Button(
                         onClick = { showTestRing = true },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
                         shape = RoundedCornerShape(18.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) { Text("Test ring", fontSize = 12.sp, maxLines = 1) }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val syncLabel = SyncManager.getLastStatus(ctx)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(Color(0xFF14181D), RoundedCornerShape(12.dp))
+                        .clickable { showSyncSheet = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text("🔄 PC Sync", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(syncLabel, color = Color(0xFF9E9E9E), fontSize = 11.sp, maxLines = 1)
+                }
+                val autoTradeEnabled = BybitTradeSync.isEnabled(ctx)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(if (autoTradeEnabled) Color(0xFF13221D) else Color(0xFF14181D), RoundedCornerShape(12.dp))
+                        .border(1.dp, if (autoTradeEnabled) Color(0xFF0ECB81) else Color.Transparent, RoundedCornerShape(12.dp))
+                        .clickable { showTradeApiSheet = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        "🔑 Auto Trade SL/TP",
+                        color = if (autoTradeEnabled) Color(0xFF0ECB81) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        if (autoTradeEnabled) tradeApiStatus else "Bybit, Delta, Binance, OKX, MT5",
+                        color = if (autoTradeEnabled) Color(0xFFA7F3D0) else Color(0xFF9E9E9E),
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
                 }
             }
             LazyColumn(Modifier.weight(1f)) {
@@ -261,7 +331,11 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                             scope.launch(Dispatchers.IO) {
                                 val sId = if (a.syncId.isNotEmpty()) a.syncId else UUID.randomUUID().toString().replace("-", "")
                                 val now = System.currentTimeMillis()
-                                db.dao().update(a.copy(active = !a.active, syncId = sId, updatedAtMs = now))
+                                val nextActive = !a.active
+                                BybitTradeSync.markUserEdited(ctx, sId)
+                                if (!nextActive) BybitTradeSync.noteManualDismiss(sId, a.targetPrice)
+                                db.dao().update(a.copy(active = nextActive, syncId = sId, updatedAtMs = now))
+                                AlertBackup.saveInternalMirror(ctx, db)
                                 SyncManager.pushState(ctx, db)
                             }
                         },
@@ -269,9 +343,11 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                             scope.launch(Dispatchers.IO) {
                                 val now = System.currentTimeMillis()
                                 if (a.syncId.isNotEmpty()) {
+                                    BybitTradeSync.noteManualDismiss(a.syncId, a.targetPrice)
                                     db.dao().recordDeleted(a.syncId, now)
                                 }
                                 db.dao().delete(a)
+                                AlertBackup.saveInternalMirror(ctx, db)
                                 SyncManager.pushState(ctx, db)
                             }
                         },
@@ -345,6 +421,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                                     updatedAtMs = now
                                 )
                             )
+                            AlertBackup.saveInternalMirror(ctx, db)
                             SyncManager.pushState(ctx, db)
                             withContext(Dispatchers.Main) { showSheet = false }
                         }
@@ -371,6 +448,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         scope.launch(Dispatchers.IO) {
                             val sId = if (ea.syncId.isNotEmpty()) ea.syncId else UUID.randomUUID().toString().replace("-", "")
                             val now = System.currentTimeMillis()
+                            BybitTradeSync.markUserEdited(ctx, sId, target)
                             db.dao().update(
                                 ea.copy(
                                     targetPrice = target,
@@ -385,6 +463,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                                     active = true
                                 )
                             )
+                            AlertBackup.saveInternalMirror(ctx, db)
                             SyncManager.pushState(ctx, db)
                             withContext(Dispatchers.Main) { editingAlert = null }
                         }
@@ -393,9 +472,11 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         scope.launch(Dispatchers.IO) {
                             val now = System.currentTimeMillis()
                             if (ea.syncId.isNotEmpty()) {
+                                BybitTradeSync.noteManualDismiss(ea.syncId, ea.targetPrice)
                                 db.dao().recordDeleted(ea.syncId, now)
                             }
                             db.dao().delete(ea)
+                            AlertBackup.saveInternalMirror(ctx, db)
                             SyncManager.pushState(ctx, db)
                             withContext(Dispatchers.Main) { editingAlert = null }
                         }
@@ -461,6 +542,19 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                 )
             }
         }
+        if (showTradeApiSheet) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showTradeApiSheet = false },
+                sheetState = sheetState,
+                containerColor = Color(0xFF14181D)
+            ) {
+                TradeApiSheet(
+                    onStatusUpdated = { tradeApiStatus = it },
+                    onDismiss = { showTradeApiSheet = false }
+                )
+            }
+        }
         update?.let { u ->
             val startDownload: () -> Unit = {
                 downloading = true
@@ -495,9 +589,21 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         UpdateChecker.snooze24h(ctx)
                     }
                 },
-                title = { Text("Update available: ${u.tag}") },
+                properties = DialogProperties(
+                    dismissOnBackPress = !downloading,
+                    dismissOnClickOutside = !downloading
+                ),
+                title = {
+                    Text(
+                        when {
+                            downloading -> "Downloading ${u.tag}…"
+                            downloadedApk != null -> "Ready to update (${u.tag})"
+                            else -> "Update available: ${u.tag}"
+                        }
+                    )
+                },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val sizeText = if (u.sizeBytes > 0L) " • %.1f MB".format(u.sizeBytes / 1_048_576.0) else ""
                         Text(
                             "v${BuildConfig.VERSION_NAME} → ${u.tag}$sizeText",
@@ -514,34 +620,46 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         }
                         if (downloading) {
                             val p = downloadProgress
-                            if (p != null && p.totalBytes > 0L) {
+                            if (p != null && p.totalBytes > 0L && p.percent >= 0) {
                                 LinearProgressIndicator(
                                     progress = { (p.bytesRead.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier.fillMaxWidth().height(6.dp),
+                                    color = Color(0xFFF7A600),
+                                    trackColor = Color(0xFF2A3138)
                                 )
                                 Text(
-                                    "Downloading ${p.percent}% (%.1f / %.1f MB)".format(
+                                    "${p.percent}% • %.2f / %.2f MB".format(
                                         p.bytesRead / 1_048_576.0,
                                         p.totalBytes / 1_048_576.0
                                     ),
                                     color = Color.White,
-                                    fontSize = 12.sp
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             } else {
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                                Text("Downloading APK…", color = Color.White, fontSize = 12.sp)
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(6.dp),
+                                    color = Color(0xFFF7A600),
+                                    trackColor = Color(0xFF2A3138)
+                                )
+                                Text("Downloading APK…", color = Color.White, fontSize = 13.sp)
                             }
+                            Text(
+                                "Keep BTC Alerts open. Your saved alerts stay untouched.",
+                                color = Color(0xFF9E9E9E),
+                                fontSize = 11.sp
+                            )
                         }
                         if (downloadedApk != null && !downloading) {
                             if (!UpdateChecker.canInstallPackages(ctx)) {
                                 Text(
-                                    "APK verified! Allow 'Install unknown apps' for BTC Alerts to complete installation.",
+                                    "APK verified! Allow 'Install unknown apps' for BTC Alerts to apply the update.",
                                     color = Color(0xFFF7A600),
                                     fontSize = 12.sp
                                 )
                             } else {
                                 Text(
-                                    "APK downloaded and verified. Tap Install if the prompt didn't open automatically.",
+                                    "APK downloaded and verified. Tap Update App if the installer prompt didn't open.",
                                     color = Color(0xFF0ECB81),
                                     fontSize = 12.sp
                                 )
@@ -560,11 +678,11 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                             TextButton(onClick = {
                                 waitingInstallPerm = true
                                 UpdateChecker.openUnknownSourcesSettings(ctx)
-                            }) { Text("Allow & Install") }
+                            }) { Text("Allow & Update") }
                         }
                         readyFile != null -> {
                             TextButton(onClick = { UpdateChecker.launchInstaller(ctx, readyFile) }) {
-                                Text("Install APK")
+                                Text("Update App")
                             }
                         }
                         downloadError != null -> {
@@ -639,7 +757,10 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         }
                     },
                     onGrantUnknownApps = { UpdateChecker.openUnknownSourcesSettings(ctx) },
-                    onAutostart = { showPerms = false; showAuto = true }
+                    onAutostart = { showPerms = false; showAuto = true },
+                    backupFeedback = backupFeedback,
+                    onExportBackup = { exportBackup.launch("btc-alerts-backup.json") },
+                    onImportBackup = { importBackup.launch(arrayOf("application/json", "*/*")) }
                 )
             }
         }
@@ -826,9 +947,11 @@ private fun AlertRow(
         }
         val triggerDesc = if (hasCandle || isMulti) "$condShorts ($tfDisplay)" else null
         val vwapDesc = if (isVwap) "dynamic VWAP • " else ""
+        val autoProvider = BybitTradeSync.providerTagForSyncId(a.syncId)
+        val autoDesc = if (autoProvider.isNotEmpty()) "auto $autoProvider • " else ""
         Text(
-            if (!a.active) "off • tap to edit"
-            else "$vwapDesc${if (a.oneShot) "once" else "every time"}${if (triggerDesc != null) " • $triggerDesc" else ""} • ♪ $soundLabel • tap to edit",
+            if (!a.active) "${autoDesc}off • tap to edit"
+            else "$autoDesc$vwapDesc${if (a.oneShot) "once" else "every time"}${if (triggerDesc != null) " • $triggerDesc" else ""} • ♪ $soundLabel • tap to edit",
             color = Color(0xFF9E9E9E), fontSize = 12.sp
         )
     }
@@ -1112,8 +1235,7 @@ private fun AlertSheet(
             TriggerDetector.COND_ENGULF_BULL to "Bullish Engulfing",
             TriggerDetector.COND_ENGULF_BEAR to "Bearish Engulfing",
             TriggerDetector.COND_RETEST_BOUNCE to "Retest Bounce",
-            TriggerDetector.COND_RETEST_REJECT to "Retest Reject",
-            TriggerDetector.COND_ANY_TRIGGER to "Any Pattern"
+            TriggerDetector.COND_RETEST_REJECT to "Retest Reject"
         )
 
         FlowRow(
@@ -1670,15 +1792,19 @@ private fun PermSheet(
     onGrantBattery: () -> Unit,
     onGrantFullscreen: () -> Unit,
     onGrantUnknownApps: () -> Unit,
-    onAutostart: () -> Unit
+    onAutostart: () -> Unit,
+    backupFeedback: String?,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit
 ) {
     Column(
         Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
             .padding(20.dp)
     ) {
-        Text("Permissions", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+        Text("Settings & Permissions", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(4.dp))
         Text(
             "Alerts can only wake you if Android lets the app run. Grant everything below.",
@@ -1699,6 +1825,38 @@ private fun PermSheet(
             shape = RoundedCornerShape(20.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White)
         ) { Text("Autostart help (vivo / Xiaomi / Samsung)", fontSize = 13.sp) }
+
+        HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 1.dp, modifier = Modifier.padding(vertical = 14.dp))
+
+        Text("Local Alert Backup", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Alerts stay stored locally across updates. Export or restore a JSON backup file anytime.",
+            color = Color(0xFF9E9E9E), fontSize = 12.sp
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onExportBackup,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White)
+            ) { Text("Export JSON", fontSize = 13.sp) }
+            Button(
+                onClick = onImportBackup,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF7A600), contentColor = Color.Black)
+            ) { Text("Restore JSON", fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+        }
+        if (backupFeedback != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                backupFeedback,
+                color = if (backupFeedback.startsWith("✓")) Color(0xFF0ECB81) else Color(0xFFF6465D),
+                fontSize = 12.sp
+            )
+        }
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -1929,5 +2087,284 @@ private fun SyncSheet(
                 Text("Save & Close")
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TradeApiSheet(
+    onStatusUpdated: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var enabled by remember { mutableStateOf(BybitTradeSync.isEnabled(ctx)) }
+    var provider by remember { mutableStateOf(BybitTradeSync.getProvider(ctx)) }
+    var apiKey by remember { mutableStateOf(BybitTradeSync.getApiKey(ctx)) }
+    var apiSecret by remember { mutableStateOf(BybitTradeSync.getApiSecret(ctx)) }
+    var passphrase by remember { mutableStateOf(BybitTradeSync.getPassphrase(ctx)) }
+    var webhookTarget by remember { mutableStateOf(BybitTradeSync.getWebhookTarget(ctx)) }
+    var showSecret by remember { mutableStateOf(false) }
+    var useTestnet by remember { mutableStateOf(BybitTradeSync.isTestnet(ctx)) }
+    var contractMode by remember { mutableStateOf(BybitTradeSync.getContractMode(ctx)) }
+    var autoClean by remember { mutableStateOf(BybitTradeSync.isAutoClean(ctx)) }
+    var statusText by remember { mutableStateOf(BybitTradeSync.getStatus(ctx)) }
+    var isOk by remember { mutableStateOf(statusText.startsWith("Live") || statusText.startsWith("Connected")) }
+    var testing by remember { mutableStateOf(false) }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("🔑 Auto Trade SL/TP Alerts", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Switch(checked = enabled, onCheckedChange = { enabled = it })
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Automatically places SL & TP alerts when you open a trade on your exchange or broker.",
+            color = Color(0xFF9E9E9E),
+            fontSize = 12.sp
+        )
+
+        Spacer(Modifier.height(10.dp))
+        Text("Exchange / Source", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Spacer(Modifier.height(6.dp))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            TradeProvider.entries.forEach { p ->
+                val selected = provider == p
+                Box(
+                    modifier = Modifier
+                        .background(if (selected) Color(0xFFF7A600) else Color(0xFF2A3138), RoundedCornerShape(12.dp))
+                        .clickable { provider = p }
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        p.label,
+                        color = if (selected) Color.Black else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF182333), RoundedCornerShape(10.dp))
+                .border(1.dp, Color(0xFF2962FF), RoundedCornerShape(10.dp))
+                .padding(10.dp)
+        ) {
+            Text(
+                "${provider.keyHint}\nNo lock: tap any auto alert anytime to edit price, switch to VWAP, add triggers, or delete — your edits are never overwritten.",
+                color = Color(0xFF9EC5FE),
+                fontSize = 11.sp
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        if (provider.requiresKey) {
+            OutlinedTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = { Text("${provider.label} API Key (Read-Only)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = apiSecret,
+                onValueChange = { apiSecret = it },
+                label = { Text("${provider.label} API Secret") },
+                singleLine = true,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(onClick = { showSecret = !showSecret }) {
+                        Text(if (showSecret) "Hide" else "Show", fontSize = 11.sp)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (provider.requiresPassphrase) {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = { passphrase = it },
+                    label = { Text("OKX Passphrase") },
+                    singleLine = true,
+                    visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        } else {
+            OutlinedTextField(
+                value = webhookTarget,
+                onValueChange = { webhookTarget = it },
+                label = { Text("Secret ntfy Topic or Webhook JSON URL") },
+                placeholder = { Text("e.g. my-trades-sltp-9482") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF1A2027), RoundedCornerShape(8.dp))
+                    .padding(10.dp)
+            ) {
+                Text(
+                    "Works with MT4/MT5 Gold (XAUUSD), TradingView alerts, or any exchange script. POST JSON to https://ntfy.sh/<your-topic>:\n{\"symbol\":\"XAUUSD\",\"sl\":3620,\"tp\":3680,\"tradeId\":\"t1\"}",
+                    color = Color(0xFFB0BEC5),
+                    fontSize = 11.sp
+                )
+            }
+        }
+
+        if (provider == TradeProvider.BYBIT || provider == TradeProvider.BINANCE) {
+            Spacer(Modifier.height(12.dp))
+            Text("Contract Type", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val opts = if (provider == TradeProvider.BYBIT) {
+                    listOf("INVERSE" to "BTCUSD Inverse", "LINEAR" to "BTCUSDT Linear", "BOTH" to "Both")
+                } else {
+                    listOf("LINEAR" to "USD-M Futures", "INVERSE" to "Coin-M Futures", "BOTH" to "Both")
+                }
+                opts.forEach { (mode, label) ->
+                    val selected = contractMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(if (selected) Color(0xFFF7A600) else Color(0xFF2A3138), RoundedCornerShape(12.dp))
+                            .clickable { contractMode = mode }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label,
+                            color = if (selected) Color.Black else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        if (provider.supportsTestnet) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Use ${provider.label} Testnet / Demo", color = Color(0xFFB0B0B0), fontSize = 13.sp)
+                Switch(checked = useTestnet, onCheckedChange = { useTestnet = it })
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Auto-remove untouched alerts on trade close", color = Color(0xFFB0B0B0), fontSize = 13.sp)
+            Switch(checked = autoClean, onCheckedChange = { autoClean = it })
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "● Status: $statusText",
+            color = if (isOk) Color(0xFF0ECB81) else Color(0xFF9E9E9E),
+            fontSize = 12.sp
+        )
+
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    BybitTradeSync.saveConfig(
+                        ctx = ctx,
+                        enabled = enabled,
+                        provider = provider,
+                        apiKey = apiKey,
+                        apiSecret = apiSecret,
+                        passphrase = passphrase,
+                        webhookTarget = webhookTarget,
+                        testnet = useTestnet,
+                        contractMode = contractMode,
+                        autoClean = autoClean
+                    )
+                    testing = true
+                    statusText = "Checking ${provider.label}…"
+                    scope.launch {
+                        val res = BybitTradeSync.syncNow(ctx, AlertDb.get(ctx), forceTest = true)
+                        res.fold(
+                            onSuccess = { msg ->
+                                statusText = msg
+                                isOk = true
+                                onStatusUpdated(msg)
+                            },
+                            onFailure = { err ->
+                                statusText = err.message ?: "Failed"
+                                isOk = false
+                                onStatusUpdated(statusText)
+                            }
+                        )
+                        testing = false
+                    }
+                },
+                enabled = !testing,
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0ECB81), contentColor = Color.Black)
+            ) {
+                Text(if (testing) "Checking…" else "Test & Sync", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+            Button(
+                onClick = {
+                    BybitTradeSync.saveConfig(
+                        ctx = ctx,
+                        enabled = enabled,
+                        provider = provider,
+                        apiKey = apiKey,
+                        apiSecret = apiSecret,
+                        passphrase = passphrase,
+                        webhookTarget = webhookTarget,
+                        testnet = useTestnet,
+                        contractMode = contractMode,
+                        autoClean = autoClean
+                    )
+                    scope.launch {
+                        if (enabled) {
+                            BybitTradeSync.syncNow(ctx, AlertDb.get(ctx))
+                        }
+                        withContext(Dispatchers.Main) {
+                            onStatusUpdated(BybitTradeSync.getStatus(ctx))
+                            onDismiss()
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF7A600), contentColor = Color.Black)
+            ) {
+                Text("Save & Close", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
     }
 }

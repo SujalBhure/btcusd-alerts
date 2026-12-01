@@ -254,16 +254,20 @@ object UpdateChecker {
                                 if (n <= 0) break
                                 output.write(buf, 0, n)
                                 readTotal += n
-                                if (readTotal - lastReported >= 65_536L || (total > 0L && readTotal >= total)) {
+                                if (readTotal - lastReported >= 32_768L || (total > 0L && readTotal >= total)) {
                                     lastReported = readTotal
-                                    onProgress(DownloadProgress(readTotal, total))
+                                    withContext(Dispatchers.Main) {
+                                        onProgress(DownloadProgress(readTotal, total))
+                                    }
                                 }
                             }
                             output.flush()
                         }
                     }
 
-                    onProgress(DownloadProgress(readTotal, if (total > 0L) total else readTotal))
+                    withContext(Dispatchers.Main) {
+                        onProgress(DownloadProgress(readTotal, if (total > 0L) total else readTotal))
+                    }
 
                     if (!isValidZipHeader(partFile) || partFile.length() < 100_000L) {
                         lastError = "Downloaded file is corrupted or incomplete (${partFile.length()} bytes)"

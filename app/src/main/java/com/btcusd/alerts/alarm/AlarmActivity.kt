@@ -38,7 +38,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.btcusd.alerts.R
+import com.btcusd.alerts.data.AlertBackup
 import com.btcusd.alerts.data.AlertDb
+import com.btcusd.alerts.data.BybitTradeSync
 import com.btcusd.alerts.data.SyncManager
 import com.btcusd.alerts.data.fmtPrice
 import com.btcusd.alerts.data.marketOf
@@ -261,9 +263,11 @@ class AlarmActivity : ComponentActivity() {
                                         if (!isTest && oneShot && alertId != 0L) {
                                             val a = db.dao().getById(alertId)
                                             if (a != null && a.syncId.isNotEmpty()) {
+                                                BybitTradeSync.noteManualDismiss(a.syncId, a.targetPrice)
                                                 db.dao().recordDeleted(a.syncId, System.currentTimeMillis())
                                             }
                                             db.dao().deleteById(alertId)
+                                            AlertBackup.saveInternalMirror(appCtx, db)
                                             SyncManager.pushState(appCtx, db)
                                         }
                                     }

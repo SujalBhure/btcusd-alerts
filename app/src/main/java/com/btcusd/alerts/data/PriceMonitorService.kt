@@ -42,6 +42,7 @@ class PriceMonitorService : LifecycleService() {
     private var candleJob: Job? = null
     private var vwapJob: Job? = null
     private var syncJob: Job? = null
+    private var tradeSyncJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val tickMutex = Mutex()
@@ -68,6 +69,7 @@ class PriceMonitorService : LifecycleService() {
         startVwapUpdater()
         startCandleWatcher()
         startSyncLoop()
+        startBybitTradeSyncLoop()
     }
 
     private fun persistentNotification(): Notification {
@@ -193,6 +195,21 @@ class PriceMonitorService : LifecycleService() {
             while (isActive) {
                 delay(20_000)
                 SyncManager.syncNow(this@PriceMonitorService, db)
+            }
+        }
+    }
+
+    private fun startBybitTradeSyncLoop() {
+        tradeSyncJob?.cancel()
+        tradeSyncJob = lifecycleScope.launch {
+            delay(2000)
+            while (isActive) {
+                if (BybitTradeSync.isEnabled(this@PriceMonitorService)) {
+                    runCatching { BybitTradeSync.syncNow(this@PriceMonitorService, db) }
+                    delay(6_000)
+                } else {
+                    delay(10_000)
+                }
             }
         }
     }
@@ -455,6 +472,7 @@ class PriceMonitorService : LifecycleService() {
         candleJob?.cancel()
         vwapJob?.cancel()
         syncJob?.cancel()
+        tradeSyncJob?.cancel()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }

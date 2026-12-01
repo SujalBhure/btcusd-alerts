@@ -26,7 +26,6 @@ jobs:
         run: |
           curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
-          echo "/tmp/gradle.zip" > /dev/null
           echo "/tmp/gradle-8.9/bin" >> "$GITHUB_PATH"
       - name: Run unit tests
         run: gradle :app:testDebugUnitTest --stacktrace
@@ -34,19 +33,18 @@ jobs:
         run: echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/release.keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-      - name: Build signed release & debug APKs
+      - name: Build signed release APK
         run: |
-          gradle :app:assembleDebug --stacktrace
           if [ -s /tmp/release.keystore ] && [ -n "$ANDROID_STORE_PASSWORD" ]; then
             echo "Signing release APK with repository secret keystore..."
             gradle :app:assembleRelease --stacktrace \
               -Pandroid.injected.signing.store.file=/tmp/release.keystore \
               -Pandroid.injected.signing.store.password="$ANDROID_STORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD" || \
-            (echo "Release signing failed, falling back to debug APK..." && mkdir -p app/build/outputs/apk/release && cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk)
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
           else
-            echo "Keystore secret not present or empty, packaging debug APK as release fallback..."
+            echo "Keystore secret not present or empty, building debug fallback..."
+            gradle :app:assembleDebug --stacktrace
             mkdir -p app/build/outputs/apk/release
             cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
           fi
@@ -63,21 +61,12 @@ jobs:
             VERSION="$APP_VER"
           fi
           echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
-          if [ ! -f app/build/outputs/apk/release/app-release.apk ] && [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            mkdir -p app/build/outputs/apk/release
-            cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
-          fi
           cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/btc-alerts-${VERSION}.apk"
-          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-debug.apk
-          else
-            cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/app-debug.apk
-          fi
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: btc-alerts-release
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/release/btc-alerts-*.apk
       - name: Publish to rolling release
         uses: softprops/action-gh-release@v2
         with:
@@ -85,9 +74,8 @@ jobs:
           name: Latest build
           fail_on_unmatched_files: false
           files: |
-            app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/release/btc-alerts-*.apk
-            app/build/outputs/apk/release/app-debug.apk
+            app/build/outputs/apk/release/app-release.apk
       - name: Publish version release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -97,12 +85,10 @@ jobs:
           fail_on_unmatched_files: false
           body: |
             ## ${{ github.ref_name }} — BTC & Gold Alert Desk
-            - **Reliable In-App Updates:** Direct APK download with live progress, package verification, Android 8+ unknown-sources handling, and automatic installer launch.
-            - **Opt-In Dynamic Session VWAP Alerts:** Toggle Dynamic VWAP when creating/editing an alert so the trigger level tracks today's UTC session VWAP as price & volume move.
-            - **Multi-Confirmation & Multi-Timeframe Alerts:** Combine multiple entry confirmations (e.g. Bullish Pin Bar + Bullish Engulfing + Retest Bounce) across multiple timeframes (5m, 15m, 1h, 4h) in a single alert.
-            - **Refined Level Retest Detection:** Accurate directional Support Bounce & Resistance Rejection (1-bar and 2-bar touch-and-confirm) that filters out initial breakouts, breakdowns, and flat chop.
-            - **BTC & Gold Focus:** Dedicated monitoring for BTCUSD Perpetual (Bybit) and XAUUSD Gold Spot (Swissquote).
+            - **Fixed In-App Self-Updates:** Live in-app download progress screen and release-only APK publishing (`com.btcusd.alerts`) so updates always upgrade your existing app and keep all saved alerts intact.
+            - **Local Alert Backup & Restore:** Alerts persist in local database across updates, plus 1-tap JSON Export/Restore backup in Settings.
+            - **Multi-Exchange Auto Trade SL/TP Alerts (No Lock):** Connect read-only API keys for Bybit, Delta Exchange India, Binance Futures, OKX, or a universal Webhook/ntfy topic (MT4/MT5/TradingView/any exchange). Edit price, switch to VWAP, add confirmations, or delete any auto-created alert freely with zero lock.
+            - **Cleaner Entry Confirmations:** Removed the confusing "Any Pattern" trigger; combine specific Pin Bar, Engulfing, and Retest confirmations across multiple timeframes.
           files: |
             app/build/outputs/apk/release/btc-alerts-*.apk
             app/build/outputs/apk/release/app-release.apk
-            app/build/outputs/apk/release/app-debug.apk
