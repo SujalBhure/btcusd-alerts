@@ -1,6 +1,9 @@
 package com.btcusd.alerts.data
 
-/** Unified quote for any market. absChange + chgPct drive the watchlist change line. */
+import java.util.Calendar
+import java.util.TimeZone
+
+/** Unified quote and candle provider for all supported markets. */
 object Feed {
     data class Quote(val last: Double, val absChange: Double, val chgPct: Double)
 
@@ -13,30 +16,35 @@ object Feed {
         }
         is Market.Kind.Swissquote -> {
             val spot = SwissquoteApi.spot(k.pair) ?: return null
-            // Swissquote quotes carry no day stats → 24h change proxied from Delta metal token.
+            // Swissquote quotes carry no day stats -> 24h change proxied from Delta symbol.
             val pct = DeltaApi.ticker(k.proxyDeltaSymbol)?.chgPct ?: 0.0
             Quote(spot.mid, spot.mid * pct / 100, pct)
         }
     }
 
-    suspend fun candles(m: Market, interval: String = "15", limit: Int = 96): List<BybitApi.Candle> =
+    suspend fun candles(m: Market, interval: String = "15", limit: Int = 100): List<BybitApi.Candle> =
         when (val k = m.kind) {
             is Market.Kind.BybitInverse -> BybitApi.klinesFor(k.symbol, interval, limit)
             is Market.Kind.Delta -> DeltaApi.klines(k.symbol, interval, limit)
             is Market.Kind.Swissquote -> DeltaApi.klines(k.proxyDeltaSymbol, interval, limit)
         }
 
-    fun calculateVwap(candles: List<BybitApi.Candle>): Double {
+    /**
+     * Computes daily UTC session VWAP from candles anchored to 00:00 UTC.
+     * Falls back to recent candles only during the first 2 bars of a new UTC session.
+     */
+    fun calculateVwap(candles: List<BybitApi.Candle>, nowMs: Long = System.currentTimeMillis()): Double {
         if (candles.isEmpty()) return 0.0
-        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
-            set(java.util.Calendar.HOUR_OF_DAY, 0)
-            set(java.util.Calendar.MINUTE, 0)
-            set(java.util.Calendar.SECOND, 0)
-            set(java.util.Calendar.MILLISECOND, 0)
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
         }
         val sodMs = cal.timeInMillis
         var sessionCandles = candles.filter { it.startMs >= sodMs }
-        if (sessionCandles.size < 3) {
+        if (sessionCandles.size < 2) {
             sessionCandles = if (candles.size >= 24) candles.takeLast(24) else candles
         }
         var totalVp = 0.0
@@ -50,13 +58,16 @@ object Feed {
                 totalVol += c.volume
             }
         }
-        return if (totalVol > 0.0) totalVp / totalVol
-        else if (sessionCandles.isNotEmpty()) totalTp / sessionCandles.size
-        else candles.last().close
+        return when {
+            totalVol > 0.0 -> totalVp / totalVol
+            sessionCandles.isNotEmpty() -> totalTp / sessionCandles.size
+            else -> candles.last().close
+        }
     }
 
+    /** Fetches full-day 15m candles (100 bars = 25h) to compute consistent UTC session VWAP. */
     suspend fun vwap(m: Market): Double {
-        val cdls = candles(m, interval = "15", limit = 96)
+        val cdls = candles(m, interval = "15", limit = 100)
         return calculateVwap(cdls)
     }
 }

@@ -3,6 +3,8 @@ package com.btcusd.alerts.data
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -29,7 +31,8 @@ object SyncManager {
         .build()
 
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-    private val processedMsgIds = mutableSetOf<String>()
+    private val syncMutex = Mutex()
+    private val processedMsgIds = LinkedHashSet<String>()
 
     fun getSyncCode(context: Context): String {
         val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -92,32 +95,34 @@ object SyncManager {
      * Returns true if remote changes updated the database.
      */
     suspend fun syncNow(context: Context, db: AlertDb): Boolean = withContext(Dispatchers.IO) {
-        val syncCode = getSyncCode(context)
-        val localUrl = getLocalUrl(context)
+        syncMutex.withLock {
+            val syncCode = getSyncCode(context)
+            val localUrl = getLocalUrl(context)
 
-        if (syncCode.isEmpty() && localUrl.isEmpty()) {
-            setStatus(context, "No Sync Code set")
-            return@withContext false
+            if (syncCode.isEmpty() && localUrl.isEmpty()) {
+                setStatus(context, "No Sync Code set")
+                return@withLock false
+            }
+
+            setStatus(context, "Syncing...")
+            var updated = false
+
+            try {
+                // 1. Poll incoming changes
+                val pollChanged = pollState(context, db)
+                if (pollChanged) updated = true
+
+                // 2. Push local state out
+                pushState(context, db)
+
+                setStatus(context, "Connected", syncSuccess = true)
+            } catch (e: Exception) {
+                Log.e(TAG, "Sync error: ${e.message}", e)
+                setStatus(context, "Error: ${e.message?.take(30)}")
+            }
+
+            updated
         }
-
-        setStatus(context, "Syncing...")
-        var updated = false
-
-        try {
-            // 1. Poll incoming changes
-            val pollChanged = pollState(context, db)
-            if (pollChanged) updated = true
-
-            // 2. Push local state out
-            pushState(context, db)
-
-            setStatus(context, "Connected", syncSuccess = true)
-        } catch (e: Exception) {
-            Log.e(TAG, "Sync error: ${e.message}", e)
-            setStatus(context, "Error: ${e.message?.take(30)}")
-        }
-
-        updated
     }
 
     suspend fun pushState(context: Context, db: AlertDb) = withContext(Dispatchers.IO) {
@@ -252,10 +257,18 @@ object SyncManager {
 
                             val eventObj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
                             val msgId = eventObj.optString("id", "")
-                            if (msgId.isNotEmpty() && processedMsgIds.contains(msgId)) continue
                             if (msgId.isNotEmpty()) {
-                                processedMsgIds.add(msgId)
-                                if (processedMsgIds.size > 200) processedMsgIds.clear()
+                                val alreadySeen = synchronized(processedMsgIds) {
+                                    if (msgId in processedMsgIds) true
+                                    else {
+                                        processedMsgIds.add(msgId)
+                                        if (processedMsgIds.size > 200) {
+                                            processedMsgIds.firstOrNull()?.let { processedMsgIds.remove(it) }
+                                        }
+                                        false
+                                    }
+                                }
+                                if (alreadySeen) continue
                             }
 
                             val msgStr = eventObj.optString("message", "")

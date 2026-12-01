@@ -18,25 +18,30 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -46,12 +51,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,7 +76,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.room.Room
 import com.btcusd.alerts.alarm.AlarmActivity
 import com.btcusd.alerts.alarm.RingtonePlayer
 import com.btcusd.alerts.alarm.SoundSettings
@@ -77,22 +83,20 @@ import com.btcusd.alerts.data.Alert
 import com.btcusd.alerts.data.AlertDb
 import com.btcusd.alerts.data.Feed
 import com.btcusd.alerts.data.MARKETS
-import com.btcusd.alerts.data.MIGRATION_1_2
-import com.btcusd.alerts.data.MIGRATION_2_3
-import com.btcusd.alerts.data.MIGRATION_3_4
-import com.btcusd.alerts.data.SyncManager
-import com.btcusd.alerts.data.TriggerDetector
 import com.btcusd.alerts.data.Market
 import com.btcusd.alerts.data.PriceMonitorService
+import com.btcusd.alerts.data.SyncManager
+import com.btcusd.alerts.data.TriggerDetector
 import com.btcusd.alerts.data.UpdateChecker
 import com.btcusd.alerts.data.fmtPrice
 import com.btcusd.alerts.data.marketOf
 import com.btcusd.alerts.ui.AppTheme
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private lateinit var db: AlertDb
@@ -125,6 +129,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
     val alerts by db.dao().observe().collectAsState(initial = emptyList())
     val ctx = LocalContext.current
     var quotes by remember { mutableStateOf(mapOf<String, Feed.Quote>()) }
+    var vwaps by remember { mutableStateOf(mapOf<String, Double>()) }
     var sheetMarket by remember { mutableStateOf<Market?>(null) }
     var showSheet by remember { mutableStateOf(false) }
     var editingAlert by remember { mutableStateOf<Alert?>(null) }
@@ -132,13 +137,21 @@ private fun Home(db: AlertDb, resumeTick: Int) {
     var soundRefreshKey by remember { mutableIntStateOf(0) }
     var showTestRing by remember { mutableStateOf(false) }
     var showSyncSheet by remember { mutableStateOf(false) }
+
+    // In-app update state
     var update by remember { mutableStateOf<UpdateChecker.Update?>(null) }
     var downloading by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<UpdateChecker.DownloadProgress?>(null) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    var downloadedApk by remember { mutableStateOf<File?>(null) }
+    var waitingInstallPerm by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    var upToDate by remember { mutableStateOf(false) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+
     var showAuto by remember { mutableStateOf(false) }
     var showPerms by remember { mutableStateOf(false) }
     var askedPerms by remember { mutableStateOf(false) }
-    var checking by remember { mutableStateOf(false) }
-    var upToDate by remember { mutableStateOf(false) }
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -158,59 +171,79 @@ private fun Home(db: AlertDb, resumeTick: Int) {
             if (missingPerms(ctx).isNotEmpty()) showPerms = true
         }
         if (showPerms && missingPerms(ctx).isEmpty()) showPerms = false
-        if (!UpdateChecker.snoozed(ctx)) update = UpdateChecker.check()
+
+        val pendingApk = downloadedApk
+        if (waitingInstallPerm && pendingApk != null && pendingApk.exists() && UpdateChecker.canInstallPackages(ctx)) {
+            waitingInstallPerm = false
+            UpdateChecker.launchInstaller(ctx, pendingApk)
+        }
     }
 
     LaunchedEffect(Unit) {
         scope.launch(Dispatchers.IO) { runCatching { db.dao().cleanupFiredOnce() } }
-        if (!UpdateChecker.snoozed(ctx)) update = UpdateChecker.check()
+        if (!UpdateChecker.snoozed(ctx)) {
+            val res = UpdateChecker.checkForUpdate()
+            if (res is UpdateChecker.CheckResult.Available) {
+                update = res.update
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
         while (true) {
             val fresh = MARKETS.mapNotNull { m -> Feed.quote(m)?.let { m.id to it } }.toMap()
             if (fresh.isNotEmpty()) quotes = fresh
+            val freshVwaps = MARKETS.mapNotNull { m ->
+                val v = Feed.vwap(m)
+                if (v > 0.0) m.id to v else null
+            }.toMap()
+            if (freshVwaps.isNotEmpty()) vwaps = freshVwaps
             delay(15_000)
         }
     }
 
     Scaffold(
-        containerColor = Color(0xFF000000)
+        containerColor = Color(0xFF0B0E11)
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad)) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("BTC Alerts", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { showPerms = true }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showPerms = true }, modifier = Modifier.size(38.dp)) {
                         Icon(Icons.Default.Settings, contentDescription = "Permissions", tint = Color.White)
                     }
                     Button(
                         onClick = { showSyncSheet = true },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
-                        shape = RoundedCornerShape(20.dp)
-                    ) { Text("🔄 Sync", fontSize = 13.sp) }
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) { Text("Sync", fontSize = 12.sp, maxLines = 1) }
                     Button(
                         onClick = {
                             RingtonePlayer.stop(ctx)
                             showSound = true
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
-                        shape = RoundedCornerShape(20.dp)
-                    ) { Text("Sound", fontSize = 13.sp) }
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) { Text("Sound", fontSize = 12.sp, maxLines = 1) }
                     Button(
                         onClick = { showTestRing = true },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
-                        shape = RoundedCornerShape(20.dp)
-                    ) { Text("Test ring", fontSize = 13.sp) }
+                        shape = RoundedCornerShape(18.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) { Text("Test ring", fontSize = 12.sp, maxLines = 1) }
                 }
             }
             LazyColumn(Modifier.weight(1f)) {
                 items(MARKETS, key = { it.id }) { m ->
                     WatchRow(m, quotes[m.id], alerts.count { it.symbol == m.id && it.active }) {
-                        sheetMarket = m; showSheet = true
+                        sheetMarket = m
+                        showSheet = true
                     }
                 }
                 item {
@@ -223,6 +256,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                 items(alerts, key = { "a" + it.id }) { a ->
                     AlertRow(
                         a = a,
+                        liveVwap = vwaps[a.symbol] ?: 0.0,
                         onToggle = {
                             scope.launch(Dispatchers.IO) {
                                 val sId = if (a.syncId.isNotEmpty()) a.syncId else UUID.randomUUID().toString().replace("-", "")
@@ -245,7 +279,11 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                     )
                 }
                 item {
-                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
                             "BTC Alerts v${BuildConfig.VERSION_NAME}",
                             color = Color(0xFF9E9E9E), fontSize = 12.sp
@@ -254,9 +292,20 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                             if (!checking) {
                                 checking = true
                                 scope.launch {
-                                    val u = UpdateChecker.check()
+                                    when (val res = UpdateChecker.checkForUpdate()) {
+                                        is UpdateChecker.CheckResult.Available -> {
+                                            UpdateChecker.clearSnooze(ctx)
+                                            downloading = false
+                                            downloadProgress = null
+                                            downloadError = null
+                                            downloadedApk = null
+                                            waitingInstallPerm = false
+                                            update = res.update
+                                        }
+                                        is UpdateChecker.CheckResult.UpToDate -> upToDate = true
+                                        is UpdateChecker.CheckResult.Error -> checkError = res.message
+                                    }
                                     checking = false
-                                    if (u != null) update = u else upToDate = true
                                 }
                             }
                         }) { Text(if (checking) "Checking…" else "Check for updates", fontSize = 12.sp) }
@@ -266,10 +315,16 @@ private fun Home(db: AlertDb, resumeTick: Int) {
         }
         val sm = sheetMarket
         if (showSheet && sm != null) {
-            ModalBottomSheet(onDismissRequest = { showSheet = false }, containerColor = Color(0xFF14181D)) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showSheet = false },
+                sheetState = sheetState,
+                containerColor = Color(0xFF14181D)
+            ) {
                 AlertSheet(
                     market = sm,
                     current = quotes[sm.id]?.last ?: 0.0,
+                    cachedVwap = vwaps[sm.id] ?: 0.0,
                     soundRefreshKey = soundRefreshKey,
                     initialAlert = null,
                     onSave = { target, tone, onceMode, alertType, triggerCondition, timeframe ->
@@ -300,10 +355,16 @@ private fun Home(db: AlertDb, resumeTick: Int) {
         val ea = editingAlert
         if (ea != null) {
             val em = marketOf(ea.symbol)
-            ModalBottomSheet(onDismissRequest = { editingAlert = null }, containerColor = Color(0xFF14181D)) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { editingAlert = null },
+                sheetState = sheetState,
+                containerColor = Color(0xFF14181D)
+            ) {
                 AlertSheet(
                     market = em,
                     current = quotes[em.id]?.last ?: 0.0,
+                    cachedVwap = vwaps[em.id] ?: 0.0,
                     soundRefreshKey = soundRefreshKey,
                     initialAlert = ea,
                     onSave = { target, tone, onceMode, alertType, triggerCondition, timeframe ->
@@ -376,7 +437,6 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         val fallbackPrice = when (m.id) {
                             "BTCUSD" -> 62000.0
                             "XAUUSD" -> 3650.0
-                            "USOIL" -> 83.5
                             else -> 100.0
                         }
                         val price = q?.last ?: fallbackPrice
@@ -402,19 +462,128 @@ private fun Home(db: AlertDb, resumeTick: Int) {
             }
         }
         update?.let { u ->
+            val startDownload: () -> Unit = {
+                downloading = true
+                downloadError = null
+                downloadProgress = UpdateChecker.DownloadProgress(0L, u.sizeBytes)
+                scope.launch {
+                    when (val res = UpdateChecker.downloadUpdate(ctx, u) { p -> downloadProgress = p }) {
+                        is UpdateChecker.DownloadResult.Ready -> {
+                            downloading = false
+                            downloadedApk = res.file
+                            if (UpdateChecker.canInstallPackages(ctx)) {
+                                val launched = UpdateChecker.launchInstaller(ctx, res.file)
+                                if (!launched) {
+                                    downloadError = "Could not open system package installer."
+                                }
+                            } else {
+                                waitingInstallPerm = true
+                            }
+                        }
+                        is UpdateChecker.DownloadResult.Error -> {
+                            downloading = false
+                            downloadError = res.message
+                        }
+                    }
+                }
+            }
+
             AlertDialog(
-                onDismissRequest = { update = null; UpdateChecker.snooze24h(ctx) },
-                title = { Text("Update available: ${u.tag}") },
-                text = { Text("A new BTC Alerts build is ready. Download and install it now?") },
-                confirmButton = {
-                    TextButton(onClick = {
-                        downloading = true
-                        UpdateChecker.downloadAndInstall(ctx, u.apkUrl)
+                onDismissRequest = {
+                    if (!downloading) {
                         update = null
-                    }) { Text(if (downloading) "Downloading…" else "Update now") }
+                        UpdateChecker.snooze24h(ctx)
+                    }
+                },
+                title = { Text("Update available: ${u.tag}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val sizeText = if (u.sizeBytes > 0L) " • %.1f MB".format(u.sizeBytes / 1_048_576.0) else ""
+                        Text(
+                            "v${BuildConfig.VERSION_NAME} → ${u.tag}$sizeText",
+                            color = Color(0xFFF7A600),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (u.releaseNotes.isNotBlank() && !downloading && downloadedApk == null) {
+                            Text(
+                                u.releaseNotes.take(400),
+                                color = Color(0xFFB0B0B0),
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (downloading) {
+                            val p = downloadProgress
+                            if (p != null && p.totalBytes > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { (p.bytesRead.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    "Downloading ${p.percent}% (%.1f / %.1f MB)".format(
+                                        p.bytesRead / 1_048_576.0,
+                                        p.totalBytes / 1_048_576.0
+                                    ),
+                                    color = Color.White,
+                                    fontSize = 12.sp
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("Downloading APK…", color = Color.White, fontSize = 12.sp)
+                            }
+                        }
+                        if (downloadedApk != null && !downloading) {
+                            if (!UpdateChecker.canInstallPackages(ctx)) {
+                                Text(
+                                    "APK verified! Allow 'Install unknown apps' for BTC Alerts to complete installation.",
+                                    color = Color(0xFFF7A600),
+                                    fontSize = 12.sp
+                                )
+                            } else {
+                                Text(
+                                    "APK downloaded and verified. Tap Install if the prompt didn't open automatically.",
+                                    color = Color(0xFF0ECB81),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                        if (downloadError != null) {
+                            Text(downloadError!!, color = Color(0xFFF6465D), fontSize = 12.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    val readyFile = downloadedApk
+                    when {
+                        downloading -> TextButton(onClick = {}, enabled = false) { Text("Downloading…") }
+                        readyFile != null && !UpdateChecker.canInstallPackages(ctx) -> {
+                            TextButton(onClick = {
+                                waitingInstallPerm = true
+                                UpdateChecker.openUnknownSourcesSettings(ctx)
+                            }) { Text("Allow & Install") }
+                        }
+                        readyFile != null -> {
+                            TextButton(onClick = { UpdateChecker.launchInstaller(ctx, readyFile) }) {
+                                Text("Install APK")
+                            }
+                        }
+                        downloadError != null -> {
+                            TextButton(onClick = startDownload) { Text("Retry") }
+                        }
+                        else -> {
+                            TextButton(onClick = startDownload) { Text("Update now") }
+                        }
+                    }
                 },
                 dismissButton = {
-                    TextButton(onClick = { update = null; UpdateChecker.snooze24h(ctx) }) { Text("Later") }
+                    if (!downloading) {
+                        TextButton(onClick = {
+                            update = null
+                            downloadedApk = null
+                            waitingInstallPerm = false
+                            UpdateChecker.snooze24h(ctx)
+                        }) { Text("Later") }
+                    }
                 }
             )
         }
@@ -428,10 +597,21 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                 }
             )
         }
+        checkError?.let { err ->
+            AlertDialog(
+                onDismissRequest = { checkError = null },
+                title = { Text("Update check failed") },
+                text = { Text(err) },
+                confirmButton = {
+                    TextButton(onClick = { checkError = null }) { Text("OK") }
+                }
+            )
+        }
         if (showPerms) {
             ModalBottomSheet(onDismissRequest = { showPerms = false }, containerColor = Color(0xFF14181D)) {
                 PermSheet(
                     missing = missingPerms(ctx),
+                    canInstallUpdates = UpdateChecker.canInstallPackages(ctx),
                     onGrantNotifications = {
                         if (Build.VERSION.SDK_INT >= 33) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
                     },
@@ -458,6 +638,7 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                             ).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName))
                         }
                     },
+                    onGrantUnknownApps = { UpdateChecker.openUnknownSourcesSettings(ctx) },
                     onAutostart = { showPerms = false; showAuto = true }
                 )
             }
@@ -521,9 +702,11 @@ private fun WatchRow(m: Market, q: Feed.Quote?, activeCount: Int, onTap: () -> U
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AlertRow(
     a: Alert,
+    liveVwap: Double,
     onToggle: () -> Unit,
     onDelete: () -> Unit,
     onEdit: () -> Unit
@@ -539,18 +722,55 @@ private fun AlertRow(
         else -> Triple(Color(0x33AB47BC), Color(0xFFAB47BC), Color(0xFFE1BEE7))
     }
 
-    Row(
+    val trigConds = TriggerDetector.parseConditions(a.triggerCondition)
+    val tfs = TriggerDetector.parseTimeframes(a.timeframe)
+    val hasCandle = trigConds.any { it != TriggerDetector.COND_CROSS }
+    val isMulti = trigConds.size > 1 || tfs.size > 1
+    val tfDisplay = tfs.mapNotNull { it.toIntOrNull() }.sorted()
+        .map { TriggerDetector.formatTimeframe(it.toString()) }
+        .joinToString(",")
+    val condShorts = trigConds.joinToString("/") {
+        when (it) {
+            TriggerDetector.COND_CROSS -> "CROSS"
+            TriggerDetector.COND_PINBAR_BULL -> "BULL_PIN"
+            TriggerDetector.COND_PINBAR_BEAR -> "BEAR_PIN"
+            TriggerDetector.COND_ENGULF_BULL -> "BULL_ENGULF"
+            TriggerDetector.COND_ENGULF_BEAR -> "BEAR_ENGULF"
+            TriggerDetector.COND_RETEST_BOUNCE -> "BOUNCE"
+            TriggerDetector.COND_RETEST_REJECT -> "REJECT"
+            TriggerDetector.COND_PINBAR -> "PINBAR"
+            TriggerDetector.COND_ENGULFING -> "ENGULF"
+            TriggerDetector.COND_RETEST -> "RETEST"
+            TriggerDetector.COND_ANY_TRIGGER -> "PATTERN"
+            else -> it
+        }
+    }
+    val isVwap = a.targetPrice <= 0.0
+    val targetLabel = if (isVwap) {
+        if (liveVwap > 0.0) "${m.id} @ ⚡ VWAP ($${fmtPrice(m, liveVwap)})"
+        else "${m.id} @ ⚡ Dynamic VWAP"
+    } else {
+        "${m.id} @ $${fmtPrice(m, a.targetPrice)}"
+    }
+
+    Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 4.dp)
             .background(Color(0xFF14181D), RoundedCornerShape(12.dp))
             .clickable(onClick = onEdit)
-            .padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(14.dp)
     ) {
-        Column(Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Box(
                     modifier = Modifier
                         .background(badgeBg, RoundedCornerShape(6.dp))
@@ -560,84 +780,66 @@ private fun AlertRow(
                     Text(a.alertType, color = badgeFg, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
 
-                val trigConds = a.triggerCondition.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                val tfs = a.timeframe.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                val hasCandle = trigConds.any { it != TriggerDetector.COND_CROSS }
-                val isMulti = trigConds.size > 1 || tfs.size > 1
-
-                val tfDisplay = tfs.mapNotNull { it.toIntOrNull() }.sorted().map { if (it in listOf(5, 15)) "${it}m" else "${it / 60}h" }.joinToString(",")
-                val condShorts = trigConds.map {
-                    when (it) {
-                        TriggerDetector.COND_CROSS -> "CROSS"
-                        TriggerDetector.COND_PINBAR_BULL -> "BULL_PIN"
-                        TriggerDetector.COND_PINBAR_BEAR -> "BEAR_PIN"
-                        TriggerDetector.COND_ENGULF_BULL -> "BULL_ENGULF"
-                        TriggerDetector.COND_ENGULF_BEAR -> "BEAR_ENGULF"
-                        TriggerDetector.COND_RETEST_BOUNCE -> "BOUNCE"
-                        TriggerDetector.COND_RETEST_REJECT -> "REJECT"
-                        TriggerDetector.COND_PINBAR -> "PINBAR"
-                        TriggerDetector.COND_ENGULFING -> "ENGULF"
-                        TriggerDetector.COND_RETEST -> "RETEST"
-                        TriggerDetector.COND_ANY_TRIGGER -> "PATTERN"
-                        else -> it
-                    }
-                }.joinToString("/")
-
-                if (hasCandle || isMulti) {
-                    val badgeText = if (hasCandle) "⚡ $condShorts ($tfDisplay)" else "⚡ $condShorts"
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0x262962FF), RoundedCornerShape(6.dp))
-                            .border(1.dp, Color(0xFF2962FF), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(badgeText, color = Color(0xFF82B1FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                val isVwap = a.targetPrice <= 0.0
-                val targetLabel = if (isVwap) "${m.id} @ ⚡ VWAP" else "${m.id} @ $${fmtPrice(m, a.targetPrice)}"
-
                 Text(
                     targetLabel,
-                    color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
-            Spacer(Modifier.height(4.dp))
-            val soundLabel = if (a.ringtoneUri != null) {
-                "custom sound"
-            } else {
-                val typeKey = SoundSettings.keyForType(a.alertType)
-                val typeUri = SoundSettings.getSoundUri(ctx, typeKey)
-                if (typeUri != null) SoundSettings.getSoundLabel(ctx, typeKey) else "universal"
-            }
-            val triggerDesc = if (hasCandle || isMulti) {
-                "$condShorts ($tfDisplay)"
-            } else null
-            val vwapDesc = if (a.targetPrice <= 0.0) "dynamic VWAP • " else ""
-            Text(
-                if (!a.active) "off • tap to edit"
-                else "$vwapDesc${if (a.oneShot) "once" else "every time"}${if (triggerDesc != null) " • $triggerDesc" else ""} • ♪ $soundLabel • tap to edit",
-                color = Color(0xFF9E9E9E), fontSize = 13.sp
-            )
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Switch(checked = a.active, onCheckedChange = { onToggle() })
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Default.Edit, contentDescription = "Edit alert", tint = Color(0xFFB0B0B0), modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFF9E9E9E))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = a.active, onCheckedChange = { onToggle() })
+                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit alert", tint = Color(0xFFB0B0B0), modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFF9E9E9E), modifier = Modifier.size(18.dp))
+                }
             }
         }
+
+        if (hasCandle || isMulti) {
+            Spacer(Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val badgeText = if (hasCandle) "⚡ $condShorts ($tfDisplay)" else "⚡ $condShorts"
+                Box(
+                    modifier = Modifier
+                        .background(Color(0x262962FF), RoundedCornerShape(6.dp))
+                        .border(1.dp, Color(0xFF2962FF), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(badgeText, color = Color(0xFF82B1FF), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        val soundLabel = if (a.ringtoneUri != null) {
+            "custom sound"
+        } else {
+            val typeKey = SoundSettings.keyForType(a.alertType)
+            val typeUri = SoundSettings.getSoundUri(ctx, typeKey)
+            if (typeUri != null) SoundSettings.getSoundLabel(ctx, typeKey) else "universal"
+        }
+        val triggerDesc = if (hasCandle || isMulti) "$condShorts ($tfDisplay)" else null
+        val vwapDesc = if (isVwap) "dynamic VWAP • " else ""
+        Text(
+            if (!a.active) "off • tap to edit"
+            else "$vwapDesc${if (a.oneShot) "once" else "every time"}${if (triggerDesc != null) " • $triggerDesc" else ""} • ♪ $soundLabel • tap to edit",
+            color = Color(0xFF9E9E9E), fontSize = 12.sp
+        )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun AlertSheet(
     market: Market,
     current: Double,
+    cachedVwap: Double,
     soundRefreshKey: Int,
     initialAlert: Alert? = null,
     onSave: (Double, String?, Boolean, String, String, String) -> Unit,
@@ -646,27 +848,36 @@ private fun AlertSheet(
     val ctx = LocalContext.current
     val isInitialVwap = initialAlert?.let { it.targetPrice <= 0.0 } ?: false
     var isVwap by remember { mutableStateOf(isInitialVwap) }
+    var liveVwap by remember(market.id) { mutableStateOf(cachedVwap) }
+    var priceError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(market.id) {
+        val fetched = Feed.vwap(market)
+        if (fetched > 0.0) liveVwap = fetched
+    }
+
     var text by remember {
         mutableStateOf(
-            if (isInitialVwap) "VWAP"
+            if (isInitialVwap) ""
             else if (initialAlert != null) {
                 if (initialAlert.targetPrice % 1.0 == 0.0) initialAlert.targetPrice.toLong().toString()
                 else initialAlert.targetPrice.toString()
             } else if (current > 0) {
-                "${current.toInt()}"
+                if (current % 1.0 == 0.0) current.toLong().toString()
+                else "%.${market.decimals}f".format(current)
             } else ""
         )
     }
     var once by remember { mutableStateOf(initialAlert?.oneShot ?: true) }
 
     val initialTriggers = remember(initialAlert) {
-        initialAlert?.triggerCondition?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+        initialAlert?.let { TriggerDetector.parseConditions(it.triggerCondition).toSet() }
             ?: setOf(TriggerDetector.COND_CROSS)
     }
     var selectedTriggers by remember { mutableStateOf(initialTriggers) }
 
     val initialTfs = remember(initialAlert) {
-        initialAlert?.timeframe?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+        initialAlert?.let { TriggerDetector.parseTimeframes(it.timeframe).toSet() }
             ?: setOf("15")
     }
     var selectedTfs by remember { mutableStateOf(initialTfs) }
@@ -706,10 +917,11 @@ private fun AlertSheet(
 
     val pickCustomTone = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            val savedUri = SoundSettings.saveCustomAudio(ctx, uri, "alert_temp_${System.currentTimeMillis()}")
+            val tempKey = "alert_temp_${System.currentTimeMillis()}"
+            val savedUri = SoundSettings.saveCustomAudio(ctx, uri, tempKey)
             if (savedUri != null) {
                 customToneUri = savedUri
-                customToneName = SoundSettings.getSoundLabel(ctx, "alert_temp_${System.currentTimeMillis()}")
+                customToneName = SoundSettings.getSoundLabel(ctx, tempKey)
             }
         }
     }
@@ -726,7 +938,14 @@ private fun AlertSheet(
 
     val displayToneName = customToneName?.let { "$it (override)" } ?: typeSoundLabel
 
-    Column(Modifier.fillMaxWidth().padding(20.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+    ) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -740,73 +959,136 @@ private fun AlertSheet(
                 Text("Live: $${fmtPrice(market, current)}", color = Color(0xFFF7A600), fontSize = 13.sp)
             }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // Price Input
-        OutlinedTextField(
-            value = text,
-            onValueChange = {
-                isVwap = false
-                text = it.filter { c -> c.isDigit() || c == '.' }
-            },
-            label = { Text("Target price (${market.id})") },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        // VWAP Quick Controls
-        val coroutineScope = rememberCoroutineScope()
+        // Target Mode Switcher: Fixed Price vs Opt-In Dynamic VWAP
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            // Track Dynamic VWAP button
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(
-                        if (isVwap) Color(0xFF2962FF) else Color(0xFF2A3138),
-                        RoundedCornerShape(12.dp)
-                    )
-                    .clickable {
-                        isVwap = !isVwap
-                        if (isVwap) text = "VWAP"
-                        else if (text == "VWAP") text = if (current > 0) "${current.toInt()}" else ""
-                    }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    "⚡ Track Dynamic VWAP",
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = if (isVwap) FontWeight.Bold else FontWeight.Normal
-                )
-            }
-
-            // Quick Fill live VWAP button
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .background(Color(0xFF2A3138), RoundedCornerShape(12.dp))
-                    .clickable {
-                        coroutineScope.launch {
-                            val v = Feed.vwap(market)
-                            if (v > 0) {
-                                isVwap = false
-                                text = if (v % 1.0 == 0.0) v.toLong().toString() else "%.2f".format(v)
+            listOf(false to "Fixed Price", true to "⚡ Dynamic VWAP").forEach { (vwapMode, label) ->
+                val selected = isVwap == vwapMode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(
+                            if (selected) (if (vwapMode) Color(0xFF2962FF) else Color(0xFFF7A600)) else Color(0xFF2A3138),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable {
+                            isVwap = vwapMode
+                            priceError = null
+                            if (!vwapMode && text.isBlank() && current > 0) {
+                                text = "%.${market.decimals}f".format(current)
                             }
                         }
-                    }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        label,
+                        color = if (selected && !vwapMode) Color.Black else Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (isVwap) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF182333), RoundedCornerShape(12.dp))
+                    .border(1.dp, Color(0xFF2962FF), RoundedCornerShape(12.dp))
+                    .padding(14.dp)
             ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("⚡ Dynamic Session VWAP", color = Color(0xFF82B1FF), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (liveVwap > 0.0) "$${fmtPrice(market, liveVwap)}" else "Loading…",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Set to Live VWAP",
-                    color = Color(0xFFF7A600),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    "Alert tracks today's UTC VWAP automatically as price & volume move. Only fires when price touches or confirms at VWAP.",
+                    color = Color(0xFFB0C4DE),
+                    fontSize = 12.sp
                 )
+            }
+        } else {
+            OutlinedTextField(
+                value = text,
+                onValueChange = {
+                    priceError = null
+                    text = it.filter { c -> c.isDigit() || c == '.' }
+                },
+                label = { Text("Target price (${market.id})") },
+                isError = priceError != null,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (priceError != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(priceError!!, color = Color(0xFFF6465D), fontSize = 12.sp)
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            val quickButtons = listOf(
+                "-1%" to 0.99,
+                "-0.5%" to 0.995,
+                "Live" to 1.0,
+                "+0.5%" to 1.005,
+                "+1%" to 1.01
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                quickButtons.forEach { (label, mult) ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .background(Color(0xFF2A3138), RoundedCornerShape(10.dp))
+                            .clickable {
+                                if (current > 0.0) {
+                                    priceError = null
+                                    val v = current * mult
+                                    text = "%.${market.decimals}f".format(v)
+                                }
+                            }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = Color(0xFFB0B0B0), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+            if (liveVwap > 0.0) {
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1F262E), RoundedCornerShape(10.dp))
+                        .clickable {
+                            priceError = null
+                            text = "%.${market.decimals}f".format(liveVwap)
+                        }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Fill Static Snapshot of VWAP ($${fmtPrice(market, liveVwap)})",
+                        color = Color(0xFFF7A600),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
 
@@ -818,31 +1100,31 @@ private fun AlertSheet(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Trigger Conditions", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text("Tap to combine multiple", color = Color(0xFF82B1FF), fontSize = 12.sp)
+            Text("Entry Confirmations", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text("Select as many as you want", color = Color(0xFF82B1FF), fontSize = 12.sp)
         }
         Spacer(Modifier.height(6.dp))
-        val row1Options = listOf(
-            Triple(TriggerDetector.COND_CROSS, "Cross", "Instant"),
-            Triple(TriggerDetector.COND_PINBAR_BULL, "Bullish Pin", "Hammer"),
-            Triple(TriggerDetector.COND_PINBAR_BEAR, "Bearish Pin", "Star")
-        )
-        val row2Options = listOf(
-            Triple(TriggerDetector.COND_ENGULF_BULL, "Bull Engulf", "Bullish"),
-            Triple(TriggerDetector.COND_ENGULF_BEAR, "Bear Engulf", "Bearish"),
-            Triple(TriggerDetector.COND_ANY_TRIGGER, "Any Pattern", "All")
-        )
-        val row3Options = listOf(
-            Triple(TriggerDetector.COND_RETEST_BOUNCE, "Retest Bounce", "Support"),
-            Triple(TriggerDetector.COND_RETEST_REJECT, "Retest Reject", "Resistance")
+
+        val triggerOptions = listOf(
+            TriggerDetector.COND_CROSS to "Cross / Touch",
+            TriggerDetector.COND_PINBAR_BULL to "Bullish Pin Bar",
+            TriggerDetector.COND_PINBAR_BEAR to "Bearish Pin Bar",
+            TriggerDetector.COND_ENGULF_BULL to "Bullish Engulfing",
+            TriggerDetector.COND_ENGULF_BEAR to "Bearish Engulfing",
+            TriggerDetector.COND_RETEST_BOUNCE to "Retest Bounce",
+            TriggerDetector.COND_RETEST_REJECT to "Retest Reject",
+            TriggerDetector.COND_ANY_TRIGGER to "Any Pattern"
         )
 
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            row1Options.forEach { (cond, label, _) ->
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            triggerOptions.forEach { (cond, label) ->
                 val isSelected = cond in selectedTriggers
                 Box(
                     modifier = Modifier
-                        .weight(1f)
                         .background(
                             if (isSelected) Color(0xFF2962FF) else Color(0xFF2A3138),
                             RoundedCornerShape(16.dp)
@@ -854,11 +1136,11 @@ private fun AlertSheet(
                                 selectedTriggers + cond
                             }
                         }
-                        .padding(vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        label,
+                        if (isSelected) "✓ $label" else label,
                         color = Color.White,
                         fontSize = 12.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
@@ -866,64 +1148,40 @@ private fun AlertSheet(
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
+
+        Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            row2Options.forEach { (cond, label, _) ->
-                val isSelected = cond in selectedTriggers
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .background(
-                            if (isSelected) Color(0xFF2962FF) else Color(0xFF2A3138),
-                            RoundedCornerShape(16.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(Color(0xFF1A2E25), RoundedCornerShape(10.dp))
+                    .clickable {
+                        selectedTriggers = setOf(
+                            TriggerDetector.COND_PINBAR_BULL,
+                            TriggerDetector.COND_ENGULF_BULL,
+                            TriggerDetector.COND_RETEST_BOUNCE
                         )
-                        .clickable {
-                            selectedTriggers = if (isSelected) {
-                                if (selectedTriggers.size > 1) selectedTriggers - cond else selectedTriggers
-                            } else {
-                                selectedTriggers + cond
-                            }
-                        }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        label,
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                    )
-                }
+                    }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("+ All Bullish Set", color = Color(0xFF0ECB81), fontSize = 11.sp, fontWeight = FontWeight.Medium)
             }
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            row3Options.forEach { (cond, label, _) ->
-                val isSelected = cond in selectedTriggers
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .background(
-                            if (isSelected) Color(0xFF2962FF) else Color(0xFF2A3138),
-                            RoundedCornerShape(16.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .background(Color(0xFF2E1A1E), RoundedCornerShape(10.dp))
+                    .clickable {
+                        selectedTriggers = setOf(
+                            TriggerDetector.COND_PINBAR_BEAR,
+                            TriggerDetector.COND_ENGULF_BEAR,
+                            TriggerDetector.COND_RETEST_REJECT
                         )
-                        .clickable {
-                            selectedTriggers = if (isSelected) {
-                                if (selectedTriggers.size > 1) selectedTriggers - cond else selectedTriggers
-                            } else {
-                                selectedTriggers + cond
-                            }
-                        }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        label,
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                    )
-                }
+                    }
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("+ All Bearish Set", color = Color(0xFFF6465D), fontSize = 11.sp, fontWeight = FontWeight.Medium)
             }
         }
 
@@ -937,7 +1195,7 @@ private fun AlertSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Candle Timeframes", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                Text("Tap multiple timeframes", color = Color(0xFFF7A600), fontSize = 12.sp)
+                Text("Select multiple timeframes", color = Color(0xFFF7A600), fontSize = 12.sp)
             }
             Spacer(Modifier.height(6.dp))
             val tfOptions = listOf("5" to "5m", "15" to "15m", "60" to "1h", "240" to "4h")
@@ -958,11 +1216,11 @@ private fun AlertSheet(
                                     selectedTfs + tfVal
                                 }
                             }
-                            .padding(vertical = 7.dp),
+                            .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            tfLabel,
+                            if (isSelected) "✓ $tfLabel" else tfLabel,
                             color = if (isSelected) Color.Black else Color.White,
                             fontSize = 12.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
@@ -977,8 +1235,9 @@ private fun AlertSheet(
         val candleConds = selectedTriggers.filter { it != TriggerDetector.COND_CROSS }
         val hasCross = TriggerDetector.COND_CROSS in selectedTriggers
         val totalCombos = (candleConds.size * (if (hasCandleTriggers) selectedTfs.size else 1)) + (if (hasCross) 1 else 0)
-        val sortedTfs = selectedTfs.mapNotNull { it.toIntOrNull() }.sorted().map { if (it in listOf(5, 15)) "${it}m" else "${it / 60}h" }.joinToString(",")
-        val condSummary = selectedTriggers.map {
+        val sortedTfs = selectedTfs.mapNotNull { it.toIntOrNull() }.sorted()
+            .joinToString(", ") { TriggerDetector.formatTimeframe(it.toString()) }
+        val condSummary = selectedTriggers.sorted().joinToString(" + ") {
             when (it) {
                 TriggerDetector.COND_CROSS -> "Cross"
                 TriggerDetector.COND_PINBAR_BULL -> "BullPin"
@@ -993,15 +1252,15 @@ private fun AlertSheet(
                 TriggerDetector.COND_ANY_TRIGGER -> "AnyPattern"
                 else -> it
             }
-        }.joinToString("/")
-
-        val targetLabel = if (isVwap) "VWAP" else "Level"
-        val summaryText = if (totalCombos > 1) {
-            "⚡ $totalCombos-in-1 at $targetLabel: $condSummary on [$sortedTfs]"
-        } else {
-            "Single Alert at $targetLabel: $condSummary" + if (candleConds.isNotEmpty()) " on [$sortedTfs]" else ""
         }
-        Box(
+
+        val targetLabel = if (isVwap) "Dynamic VWAP" else "Level"
+        val summaryText = if (totalCombos > 1) {
+            "⚡ $totalCombos-in-1 at $targetLabel: $condSummary" + if (candleConds.isNotEmpty()) " on [$sortedTfs]" else ""
+        } else {
+            "Alert at $targetLabel: $condSummary" + if (candleConds.isNotEmpty()) " on [$sortedTfs]" else ""
+        }
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(if (totalCombos > 1) Color(0xFF182333) else Color(0xFF1E2329), RoundedCornerShape(8.dp))
@@ -1014,6 +1273,13 @@ private fun AlertSheet(
                 fontSize = 12.sp,
                 fontWeight = if (totalCombos > 1) FontWeight.Bold else FontWeight.Normal
             )
+            if (totalCombos > 1) {
+                Text(
+                    "Triggers immediately when ANY selected confirmation hits on ANY chosen timeframe.",
+                    color = Color(0xFF90A4AE),
+                    fontSize = 11.sp
+                )
+            }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -1110,11 +1376,13 @@ private fun AlertSheet(
         Button(
             onClick = {
                 val target = if (isVwap) -1.0 else text.toDoubleOrNull()
-                if (target != null) {
-                    val trigStr = selectedTriggers.sorted().joinToString(",")
-                    val tfStr = selectedTfs.mapNotNull { it.toIntOrNull() }.sorted().joinToString(",")
-                    onSave(target, customToneUri?.toString(), once, effectiveType, trigStr, tfStr)
+                if (target == null || (!isVwap && target <= 0.0)) {
+                    priceError = "Enter a valid price greater than 0"
+                    return@Button
                 }
+                val trigStr = selectedTriggers.sorted().joinToString(",")
+                val tfStr = selectedTfs.mapNotNull { it.toIntOrNull() }.sorted().joinToString(",")
+                onSave(target, customToneUri?.toString(), once, effectiveType, trigStr, tfStr)
             },
             modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = RoundedCornerShape(26.dp),
@@ -1177,7 +1445,6 @@ private fun SoundSettingsSheet(
         Spacer(Modifier.height(14.dp))
 
         LazyColumn(Modifier.weight(1f, fill = false)) {
-            // 1. Universal Sound
             item {
                 SoundItemRow(
                     tag = SoundSettings.KEY_UNIVERSAL,
@@ -1201,7 +1468,6 @@ private fun SoundSettingsSheet(
                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f), thickness = 1.dp, modifier = Modifier.padding(vertical = 10.dp))
             }
 
-            // 2. Alert Types
             item {
                 Text("Sounds by Alert Type", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(8.dp))
@@ -1306,7 +1572,7 @@ private fun SoundItemRow(
                     containerColor = if (isPlaying) Color(0xFFF6465D) else Color(0xFF2A3138),
                     contentColor = Color.White
                 ),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Text(if (isPlaying) "⏹ Stop" else "▶ Test", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
@@ -1315,7 +1581,7 @@ private fun SoundItemRow(
                 onClick = onPick,
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
             ) { Text("Set", fontSize = 12.sp) }
 
             if (isCustom) {
@@ -1384,7 +1650,7 @@ private fun TestRingSheet(
 }
 
 /** Keys of permissions currently missing. Empty = all good. */
-private fun missingPerms(ctx: android.content.Context): List<String> {
+private fun missingPerms(ctx: Context): List<String> {
     val out = mutableListOf<String>()
     val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
     if (nm != null && !nm.areNotificationsEnabled()) out += "notifications"
@@ -1398,13 +1664,20 @@ private fun missingPerms(ctx: android.content.Context): List<String> {
 @Composable
 private fun PermSheet(
     missing: List<String>,
+    canInstallUpdates: Boolean,
     onGrantNotifications: () -> Unit,
     onGrantOverlay: () -> Unit,
     onGrantBattery: () -> Unit,
     onGrantFullscreen: () -> Unit,
+    onGrantUnknownApps: () -> Unit,
     onAutostart: () -> Unit
 ) {
-    Column(Modifier.fillMaxWidth().padding(20.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
+    ) {
         Text("Permissions", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(4.dp))
         Text(
@@ -1418,6 +1691,7 @@ private fun PermSheet(
         if (Build.VERSION.SDK_INT >= 34) {
             PermRow("Full-screen alerts", "Android 14+ toggle for lock-screen alarms.", missing.contains("fullscreen"), onGrantFullscreen)
         }
+        PermRow("Install unknown apps", "Allow in-app APK self-updates.", !canInstallUpdates, onGrantUnknownApps)
         Spacer(Modifier.height(8.dp))
         Button(
             onClick = onAutostart,
@@ -1470,6 +1744,8 @@ private fun SyncSheet(
     Column(
         Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .imePadding()
             .padding(horizontal = 20.dp, vertical = 16.dp)
             .navigationBarsPadding()
     ) {
@@ -1531,7 +1807,7 @@ private fun SyncSheet(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
-                        val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val clip = ClipData.newPlainText("SyncCode", code.trim())
                         cb.setPrimaryClip(clip)
                         feedback = "✓ Copied Sync Code!"
@@ -1544,7 +1820,7 @@ private fun SyncSheet(
                 }
                 Button(
                     onClick = {
-                        val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        val cb = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val paste = cb.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
                         if (paste.isNotEmpty()) {
                             code = paste.trim()

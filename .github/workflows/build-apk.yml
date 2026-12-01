@@ -1,4 +1,4 @@
-name: Build debug APK (phone-friendly)
+name: Build & Release APK
 
 on:
   push:
@@ -26,24 +26,27 @@ jobs:
         run: |
           curl -sL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
+          echo "/tmp/gradle.zip" > /dev/null
           echo "/tmp/gradle-8.9/bin" >> "$GITHUB_PATH"
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
       - name: Decode signing key
         run: echo "$ANDROID_KEYSTORE_B64" | base64 -d > /tmp/release.keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-      - name: Build signed release APK
+      - name: Build signed release & debug APKs
         run: |
+          gradle :app:assembleDebug --stacktrace
           if [ -s /tmp/release.keystore ] && [ -n "$ANDROID_STORE_PASSWORD" ]; then
-            echo "Signing with repository secret keystore..."
+            echo "Signing release APK with repository secret keystore..."
             gradle :app:assembleRelease --stacktrace \
               -Pandroid.injected.signing.store.file=/tmp/release.keystore \
               -Pandroid.injected.signing.store.password="$ANDROID_STORE_PASSWORD" \
               -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
               -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD" || \
-            (echo "Release signing failed, building debug fallback..." && gradle :app:assembleDebug --stacktrace && mkdir -p app/build/outputs/apk/release && cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk)
+            (echo "Release signing failed, falling back to debug APK..." && mkdir -p app/build/outputs/apk/release && cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk)
           else
-            echo "Keystore secret not present or empty, building debug release APK..."
-            gradle :app:assembleDebug --stacktrace
+            echo "Keystore secret not present or empty, packaging debug APK as release fallback..."
             mkdir -p app/build/outputs/apk/release
             cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
           fi
@@ -54,9 +57,10 @@ jobs:
       - name: Prepare APK files for distribution
         id: prep
         run: |
-          VERSION="${GITHUB_REF_NAME:-v0.8.3}"
+          APP_VER=$(grep 'versionName' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/v\1/')
+          VERSION="${GITHUB_REF_NAME:-$APP_VER}"
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
-            VERSION="v0.8.3"
+            VERSION="$APP_VER"
           fi
           echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
           if [ ! -f app/build/outputs/apk/release/app-release.apk ] && [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
@@ -64,7 +68,6 @@ jobs:
             cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
           fi
           cp app/build/outputs/apk/release/app-release.apk "app/build/outputs/apk/release/btc-alerts-${VERSION}.apk"
-          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/btc-alerts-v0.8.3.apk
           if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
             cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-debug.apk
           else
@@ -93,14 +96,12 @@ jobs:
           name: ${{ github.ref_name }} BTC Alerts
           fail_on_unmatched_files: false
           body: |
-            ## ${{ github.ref_name }} — BTC, Gold & Oil Alert Desk
-            - **Bidirectional PC & Android Sync:** Real-time two-way synchronization of price & candlestick alerts between Windows PC app and Android phone.
-            - **Cloud & Local Wi-Fi Sync:** Connects seamlessly over Cloud Relay (4G/5G/Wi-Fi with zero setup) or direct local network.
-            - **3 Core Markets Only:** BTCUSD (Bybit Perp), XAUUSD (Gold Spot), and USOIL (WTI Crude Oil).
-            - **Multi-Condition & VWAP Alerts:** Set multiple pattern/timeframe triggers and dynamic VWAP in a single alert.
-            - **Sound Settings Preview & Stop:** Interactive Play/Stop toggle per ringtone row and master Stop button.
-            - **Emergency Dismiss Fix:** Dismissing the alarm window immediately stops all ringing, clears vibration, and cancels background notifications.
-            - **Multi-Market Test Ring:** Test ring modal allows simulating live alarms for BTC, Gold, and Oil with verified TradingView chart deep-links.
+            ## ${{ github.ref_name }} — BTC & Gold Alert Desk
+            - **Reliable In-App Updates:** Direct APK download with live progress, package verification, Android 8+ unknown-sources handling, and automatic installer launch.
+            - **Opt-In Dynamic Session VWAP Alerts:** Toggle Dynamic VWAP when creating/editing an alert so the trigger level tracks today's UTC session VWAP as price & volume move.
+            - **Multi-Confirmation & Multi-Timeframe Alerts:** Combine multiple entry confirmations (e.g. Bullish Pin Bar + Bullish Engulfing + Retest Bounce) across multiple timeframes (5m, 15m, 1h, 4h) in a single alert.
+            - **Refined Level Retest Detection:** Accurate directional Support Bounce & Resistance Rejection (1-bar and 2-bar touch-and-confirm) that filters out initial breakouts, breakdowns, and flat chop.
+            - **BTC & Gold Focus:** Dedicated monitoring for BTCUSD Perpetual (Bybit) and XAUUSD Gold Spot (Swissquote).
           files: |
             app/build/outputs/apk/release/btc-alerts-*.apk
             app/build/outputs/apk/release/app-release.apk

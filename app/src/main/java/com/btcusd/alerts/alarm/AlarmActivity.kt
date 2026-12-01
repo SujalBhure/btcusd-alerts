@@ -25,7 +25,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -38,13 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.room.Room
 import com.btcusd.alerts.R
 import com.btcusd.alerts.data.AlertDb
-import com.btcusd.alerts.data.MIGRATION_1_2
-import com.btcusd.alerts.data.MIGRATION_2_3
-import com.btcusd.alerts.data.MIGRATION_3_4
-import com.btcusd.alerts.data.TriggerDetector
+import com.btcusd.alerts.data.SyncManager
 import com.btcusd.alerts.data.fmtPrice
 import com.btcusd.alerts.data.marketOf
 import com.btcusd.alerts.data.tradingViewUrl
@@ -57,7 +52,7 @@ import kotlinx.coroutines.launch
  * Full-screen incoming-call style alarm. Shows over lock screen,
  * keeps ringing until Dismiss / Snooze. Premium black terminal look.
  * Includes Open Chart (TradingView) button, alert type indicator,
- * pattern/trigger confirmation badge, and snooze duration options.
+ * pattern/trigger confirmation badge, Dynamic VWAP readout, and snooze options.
  */
 class AlarmActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,6 +68,7 @@ class AlarmActivity : ComponentActivity() {
         val symbol = intent.getStringExtra("symbol") ?: "BTCUSD"
         val m = marketOf(symbol)
         val target = intent.getDoubleExtra("target", 0.0)
+        val isVwap = intent.getBooleanExtra("isVwap", target <= 0.0)
         val price = intent.getDoubleExtra("price", 0.0)
         val ringtoneStr = intent.getStringExtra("ringtone")
         val alertType = intent.getStringExtra("alertType") ?: "LEVEL"
@@ -86,6 +82,8 @@ class AlarmActivity : ComponentActivity() {
             if (isTest) null else ringtoneStr?.let { runCatching { Uri.parse(it) }.getOrNull() },
             if (isTest) null else alertType
         )
+
+        val appCtx = applicationContext
 
         setContent {
             AppTheme {
@@ -104,7 +102,7 @@ class AlarmActivity : ComponentActivity() {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Text(symbol + " • LIVE", color = Color(0xFF9E9E9E), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("$symbol • LIVE", color = Color(0xFF9E9E9E), fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.height(14.dp))
 
                     if (isTest) {
@@ -135,7 +133,13 @@ class AlarmActivity : ComponentActivity() {
                                 .border(1.dp, Color(0xFF2962FF), RoundedCornerShape(14.dp))
                                 .padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Text("⚡ $triggerTitle", color = Color(0xFF82B1FF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "⚡ $triggerTitle",
+                                color = Color(0xFF82B1FF),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
                         }
                     }
 
@@ -157,8 +161,13 @@ class AlarmActivity : ComponentActivity() {
                             textAlign = TextAlign.Center
                         )
                         Spacer(Modifier.height(4.dp))
+                        val targetDisplay = when {
+                            isVwap && target > 0.0 -> "Dynamic VWAP: $${fmtPrice(m, target)}"
+                            target > 0.0 -> "Level target: $${fmtPrice(m, target)}"
+                            else -> "Dynamic Session VWAP"
+                        }
                         Text(
-                            "Level target: $${fmtPrice(m, target)}",
+                            targetDisplay,
                             color = Color(0xFF9E9E9E),
                             fontSize = 13.sp
                         )
@@ -248,14 +257,14 @@ class AlarmActivity : ComponentActivity() {
                                 RingtonePlayer.stop(this@AlarmActivity)
                                 CoroutineScope(Dispatchers.IO).launch {
                                     runCatching {
-                                        val db = AlertDb.get(this@AlarmActivity)
+                                        val db = AlertDb.get(appCtx)
                                         if (!isTest && oneShot && alertId != 0L) {
                                             val a = db.dao().getById(alertId)
                                             if (a != null && a.syncId.isNotEmpty()) {
                                                 db.dao().recordDeleted(a.syncId, System.currentTimeMillis())
                                             }
                                             db.dao().deleteById(alertId)
-                                            com.btcusd.alerts.data.SyncManager.pushState(this@AlarmActivity, db)
+                                            SyncManager.pushState(appCtx, db)
                                         }
                                     }
                                 }
@@ -276,9 +285,9 @@ class AlarmActivity : ComponentActivity() {
                                 RingtonePlayer.stop(this@AlarmActivity)
                                 CoroutineScope(Dispatchers.IO).launch {
                                     runCatching {
-                                        val db = AlertDb.get(this@AlarmActivity)
+                                        val db = AlertDb.get(appCtx)
                                         if (!isTest && alertId != 0L) {
-                                             db.dao().snooze(alertId, System.currentTimeMillis() + snoozeMins * 60_000L)
+                                            db.dao().snooze(alertId, System.currentTimeMillis() + snoozeMins * 60_000L)
                                         }
                                     }
                                 }

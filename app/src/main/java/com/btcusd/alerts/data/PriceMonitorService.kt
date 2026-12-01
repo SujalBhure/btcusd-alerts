@@ -11,7 +11,6 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
-import androidx.room.Room
 import com.btcusd.alerts.MainActivity
 import com.btcusd.alerts.alarm.AlarmActivity
 import com.btcusd.alerts.alarm.SoundSettings
@@ -19,16 +18,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.WebSocket
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 /**
  * Sticky foreground service: watches every market that has an active alert.
- * Bybit inverse markets share one WebSocket; Delta markets are REST-polled.
+ * Bybit inverse markets share one WebSocket; Swissquote/Delta markets are REST-polled.
  *
  * Supports:
- * 1. Real-time Crossing alerts (instant on tick).
- * 2. Candle-based Entry Triggers & Retests (Pin Bar, Engulfing, Retest, Any Trigger)
- *    evaluated on candle close for selected timeframes (5m, 15m, 1h, 4h).
+ * 1. Real-time Crossing alerts (instant on tick), including Dynamic Session VWAP tracking.
+ * 2. Multi-condition & Multi-timeframe candle confirmations (Pin Bar, Engulfing, Retest, Any Pattern)
+ *    evaluated strictly on closed candles across selected timeframes (5m, 15m, 1h, 4h).
  */
 class PriceMonitorService : LifecycleService() {
 
@@ -37,11 +40,19 @@ class PriceMonitorService : LifecycleService() {
     private var watchJob: Job? = null
     private var pollJob: Job? = null
     private var candleJob: Job? = null
+    private var vwapJob: Job? = null
+    private var syncJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    private val tickMutex = Mutex()
+    private val candleMutex = Mutex()
+
     private val prev = mutableMapOf<String, Double>()
     private val lastTick = mutableMapOf<String, Long>()
-    private val lastFiredCandleMs = mutableMapOf<Long, Long>()
-    private val vwapCache = mutableMapOf<String, Double>()
+    private val lastFiredCandleMs = mutableMapOf<Pair<Long, String>, Long>()
+    private val lastDiffPerAlert = mutableMapOf<Long, Pair<Long, Double>>()
+    private val vwapCache = ConcurrentHashMap<String, Double>()
+    private val lastVwapFetchMs = ConcurrentHashMap<String, Long>()
 
     override fun onCreate() {
         super.onCreate()
@@ -54,6 +65,7 @@ class PriceMonitorService : LifecycleService() {
         lifecycleScope.launch { refreshFeeds() }
         startWatchdog()
         startPollLoop()
+        startVwapUpdater()
         startCandleWatcher()
         startSyncLoop()
     }
@@ -70,8 +82,8 @@ class PriceMonitorService : LifecycleService() {
         )
         return NotificationCompat.Builder(this, ch)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Watching alerts • Bybit + Delta")
-            .setContentText("tap to open BTC Alerts")
+            .setContentTitle("Watching alerts • BTC & Gold")
+            .setContentText("Tap to open BTC Alerts")
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
@@ -79,14 +91,14 @@ class PriceMonitorService : LifecycleService() {
 
     /** Bybit symbols currently needing live ticks (have active alerts, default BTCUSD). */
     private suspend fun bybitSyms(): Set<String> {
-        val ids = db.dao().active().map { it.symbol }.ifEmpty { listOf("BTCUSD") }
+        val ids = db.dao().active().map { it.symbol }.filter { isSupportedMarket(it) }.ifEmpty { listOf("BTCUSD") }
         return ids.mapNotNull { id ->
             (marketOf(id).kind as? Market.Kind.BybitInverse)?.symbol
         }.toSet()
     }
 
     private suspend fun restMarkets(): List<Market> {
-        val ids = db.dao().active().map { it.symbol }.ifEmpty { listOf("BTCUSD") }
+        val ids = db.dao().active().map { it.symbol }.filter { isSupportedMarket(it) }.ifEmpty { listOf("BTCUSD") }
         return ids.map { marketOf(it) }.filter { it.kind !is Market.Kind.BybitInverse }.distinctBy { it.id }
     }
 
@@ -122,12 +134,12 @@ class PriceMonitorService : LifecycleService() {
         }
     }
 
-    /** Non-Bybit markets (Delta, Swissquote) are REST-polled every 20s. */
+    /** Non-Bybit markets (Swissquote Gold, Delta) are REST-polled every 10s when active. */
     private fun startPollLoop() {
         pollJob?.cancel()
         pollJob = lifecycleScope.launch {
             while (isActive) {
-                delay(20_000)
+                delay(10_000)
                 for (m in restMarkets()) {
                     Feed.quote(m)?.let { onTick(m.id, it.last) }
                 }
@@ -142,7 +154,36 @@ class PriceMonitorService : LifecycleService() {
         }
     }
 
-    private var syncJob: Job? = null
+    /**
+     * Periodically refreshes UTC session VWAP (every 30s) exclusively for markets that have
+     * active Dynamic VWAP alerts (targetPrice <= 0.0), so dynamic VWAP moves with price & volume.
+     */
+    private fun startVwapUpdater() {
+        vwapJob?.cancel()
+        vwapJob = lifecycleScope.launch {
+            while (isActive) {
+                runCatching {
+                    val vwapSymbols = db.dao().active()
+                        .filter { it.targetPrice <= 0.0 && isSupportedMarket(it.symbol) }
+                        .map { it.symbol }
+                        .distinct()
+                    for (sym in vwapSymbols) {
+                        val freshVwap = Feed.vwap(marketOf(sym))
+                        if (freshVwap > 0.0) {
+                            vwapCache[sym] = freshVwap
+                            lastVwapFetchMs[sym] = System.currentTimeMillis()
+                            // Re-evaluate latest tick against updated dynamic VWAP
+                            val latestPrice = tickMutex.withLock { prev[sym] }
+                            if (latestPrice != null && latestPrice > 0.0) {
+                                onTick(sym, latestPrice)
+                            }
+                        }
+                    }
+                }
+                delay(30_000)
+            }
+        }
+    }
 
     private fun startSyncLoop() {
         syncJob?.cancel()
@@ -156,73 +197,116 @@ class PriceMonitorService : LifecycleService() {
         }
     }
 
+    private suspend fun getSessionVwap(symbol: String): Double {
+        val now = System.currentTimeMillis()
+        val cached = vwapCache[symbol] ?: 0.0
+        val lastAt = lastVwapFetchMs[symbol] ?: 0L
+        if (cached > 0.0 && now - lastAt < 30_000L) return cached
+
+        val fresh = Feed.vwap(marketOf(symbol))
+        if (fresh > 0.0) {
+            vwapCache[symbol] = fresh
+            lastVwapFetchMs[symbol] = now
+            return fresh
+        }
+        return cached
+    }
+
     /**
      * Watches closed candles for active alerts with candle conditions (RETEST, PINBAR, ENGULFING, ANY_TRIGGER).
-     * Evaluates on the latest closed candle to prevent repainting/false triggers.
+     * Evaluates strictly on completed/closed candles to prevent repainting and false signals.
      */
     private fun startCandleWatcher() {
         candleJob?.cancel()
         candleJob = lifecycleScope.launch {
             while (isActive) {
                 delay(12_000)
-                runCatching {
-                    val activeAlerts = db.dao().active()
-                    val pairs = mutableSetOf<Pair<String, String>>()
-                    for (a in activeAlerts) {
-                        val conds = (a.triggerCondition ?: "").split(",").map { it.trim() }
-                            .filter { it != TriggerDetector.COND_CROSS && it.isNotEmpty() }
-                        if (conds.isEmpty()) continue
-                        val tfs = (a.timeframe ?: "15").split(",").map { it.trim() }
-                            .filter { it.isNotEmpty() }
-                        for (tf in tfs) {
-                            pairs.add(a.symbol to tf)
+                candleMutex.withLock {
+                    runCatching {
+                        val activeAlerts = db.dao().active().filter { isSupportedMarket(it.symbol) }
+                        val pairs = mutableSetOf<Pair<String, String>>()
+                        for (a in activeAlerts) {
+                            val conds = TriggerDetector.parseConditions(a.triggerCondition)
+                                .filter { it != TriggerDetector.COND_CROSS }
+                            if (conds.isEmpty()) continue
+                            val tfs = TriggerDetector.parseTimeframes(a.timeframe)
+                            for (tf in tfs) {
+                                pairs.add(a.symbol to tf)
+                            }
                         }
-                    }
-                    if (pairs.isEmpty()) return@runCatching
+                        if (pairs.isEmpty()) return@runCatching
 
-                    for ((symbol, tf) in pairs) {
-                        val market = marketOf(symbol)
-                        val candles = Feed.candles(market, interval = tf, limit = 60)
-                        if (candles.size < 2) continue
+                        val firedInPass = mutableSetOf<Long>()
 
-                        val sessionVwap = Feed.calculateVwap(candles)
-                        if (sessionVwap > 0) vwapCache[symbol] = sessionVwap
+                        for ((symbol, tf) in pairs) {
+                            val market = marketOf(symbol)
+                            val candles = Feed.candles(market, interval = tf, limit = 60)
+                            if (candles.size < 2) continue
 
-                        // candles.last() is forming/open; candles[candles.size - 2] is completed/closed
-                        val closed = candles[candles.size - 2]
-                        val prev = candles.getOrNull(candles.size - 3)
-                        val now = System.currentTimeMillis()
-                        val tfLabel = if (tf in listOf("5", "15")) "${tf}m" else "${tf.toIntOrNull()?.div(60) ?: tf}h"
+                            val tfMinutes = tf.toLongOrNull() ?: 15L
+                            val tfMs = tfMinutes * 60_000L
+                            val now = System.currentTimeMillis()
 
-                        for (a in activeAlerts.filter { it.symbol == symbol }) {
-                            val alertTfs = (a.timeframe ?: "15").split(",").map { it.trim() }
-                            if (tf !in alertTfs) continue
+                            // Pick the most recent candle whose full bar window has actually completed.
+                            val closedIdx = candles.indexOfLast { (it.startMs + tfMs) <= now }
+                            if (closedIdx < 0) continue
 
-                            val alertConds = (a.triggerCondition ?: "").split(",").map { it.trim() }
-                                .filter { it != TriggerDetector.COND_CROSS && it.isNotEmpty() }
-                            if (alertConds.isEmpty()) continue
+                            val closed = candles[closedIdx]
+                            val prevCandle = candles.getOrNull(closedIdx - 1)
+                            val prevPrevCandle = candles.getOrNull(closedIdx - 2)
+                            val closedEndMs = closed.startMs + tfMs
+                            val tfLabel = TriggerDetector.formatTimeframe(tf)
 
-                            if (now < a.snoozeUntilMs) continue
-                            if (now - a.lastFiredMs < 60_000) continue
-                            if (lastFiredCandleMs[a.id] == closed.startMs) continue
+                            val symbolAlerts = activeAlerts.filter { it.symbol == symbol }
+                            val needsVwap = symbolAlerts.any { it.targetPrice <= 0.0 }
+                            val sessionVwap = if (needsVwap) getSessionVwap(symbol) else 0.0
 
-                            val isVwap = a.targetPrice <= 0.0
-                            val effectiveTarget = if (isVwap) sessionVwap else a.targetPrice
+                            for (a in symbolAlerts) {
+                                if (a.id in firedInPass) continue
 
-                            for (cond in alertConds) {
-                                val match = TriggerDetector.evaluate(cond, closed, prev, effectiveTarget)
-                                if (match != null) {
-                                    lastFiredCandleMs[a.id] = closed.startMs
-                                    db.dao().markFired(a.id, now)
-                                    val vwapTag = if (isVwap) " at VWAP" else ""
-                                    val descSuffix = if (isVwap) " (VWAP: $${fmtPrice(market, effectiveTarget)})" else ""
-                                    fireAlarm(
-                                        a = a,
-                                        price = closed.close,
-                                        triggerTitle = "${match.title}$vwapTag ($tfLabel)",
-                                        triggerDesc = "${match.description}$descSuffix"
+                                val alertTfs = TriggerDetector.parseTimeframes(a.timeframe)
+                                if (tf !in alertTfs) continue
+
+                                val alertConds = TriggerDetector.parseConditions(a.triggerCondition)
+                                    .filter { it != TriggerDetector.COND_CROSS }
+                                if (alertConds.isEmpty()) continue
+
+                                if (now < a.snoozeUntilMs) continue
+                                if (now - a.lastFiredMs < 60_000L) continue
+                                // Do not misfire on historical candles that already closed before the alert was created/updated.
+                                if (a.updatedAtMs > 0L && closedEndMs <= a.updatedAtMs) continue
+
+                                val key = a.id to tf
+                                if (lastFiredCandleMs[key] == closed.startMs) continue
+
+                                val isVwap = a.targetPrice <= 0.0
+                                val effectiveTarget = if (isVwap) sessionVwap else a.targetPrice
+                                if (effectiveTarget <= 0.0) continue
+
+                                for (cond in alertConds) {
+                                    val match = TriggerDetector.evaluate(
+                                        condition = cond,
+                                        candle = closed,
+                                        prevCandle = prevCandle,
+                                        targetPrice = effectiveTarget,
+                                        prevPrevCandle = prevPrevCandle
                                     )
-                                    break
+                                    if (match != null) {
+                                        lastFiredCandleMs[key] = closed.startMs
+                                        firedInPass += a.id
+                                        db.dao().markFired(a.id, now)
+                                        val vwapTag = if (isVwap) " at VWAP" else ""
+                                        val descSuffix = if (isVwap) " (VWAP: $${fmtPrice(market, effectiveTarget)})" else ""
+                                        fireAlarm(
+                                            a = a,
+                                            price = closed.close,
+                                            resolvedTarget = effectiveTarget,
+                                            isVwap = isVwap,
+                                            triggerTitle = "${match.title}$vwapTag ($tfLabel)",
+                                            triggerDesc = "${match.description}$descSuffix"
+                                        )
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -233,42 +317,67 @@ class PriceMonitorService : LifecycleService() {
     }
 
     private suspend fun onTick(marketId: String, price: Double) {
-        val p = prev[marketId]
-        prev[marketId] = price
-        lastTick[marketId] = System.currentTimeMillis()
-        if (p == null || p <= 0) return
-        val now = System.currentTimeMillis()
-        for (a in db.dao().active().filter { it.symbol == marketId }) {
-            val trigConds = (a.triggerCondition ?: TriggerDetector.COND_CROSS).split(",").map { it.trim() }
-            if (TriggerDetector.COND_CROSS !in trigConds) continue
-            if (now < a.snoozeUntilMs) continue
-            if (now - a.lastFiredMs < 60_000) continue
+        if (!price.isFinite() || price <= 0.0) return
 
-            val isVwap = a.targetPrice <= 0.0
-            var targetP = a.targetPrice
-            if (isVwap) {
-                targetP = vwapCache[marketId] ?: 0.0
-                if (targetP <= 0.0) {
-                    targetP = Feed.vwap(marketOf(marketId))
-                    vwapCache[marketId] = targetP
+        // Pre-warm VWAP outside tickMutex if any active VWAP alert lacks cached VWAP
+        val activeForMarket = db.dao().active().filter { it.symbol == marketId }
+        if (activeForMarket.any { it.targetPrice <= 0.0 } && (vwapCache[marketId] ?: 0.0) <= 0.0) {
+            getSessionVwap(marketId)
+        }
+
+        tickMutex.withLock {
+            val p = prev[marketId]
+            prev[marketId] = price
+            val now = System.currentTimeMillis()
+            lastTick[marketId] = now
+            if (p == null || p <= 0.0) return@withLock
+
+            val currentAlerts = db.dao().active().filter { it.symbol == marketId }
+            val activeIds = currentAlerts.map { it.id }.toSet()
+            lastDiffPerAlert.keys.retainAll(activeIds)
+
+            for (a in currentAlerts) {
+                val trigConds = TriggerDetector.parseConditions(a.triggerCondition)
+                if (TriggerDetector.COND_CROSS !in trigConds) continue
+                if (now < a.snoozeUntilMs) continue
+                if (now - a.lastFiredMs < 60_000L) continue
+
+                val isVwap = a.targetPrice <= 0.0
+                val targetP = if (isVwap) (vwapCache[marketId] ?: 0.0) else a.targetPrice
+                if (targetP <= 0.0) continue
+
+                val currDiff = price - targetP
+                val prevEntry = lastDiffPerAlert[a.id]
+                val prevDiff = if (prevEntry != null && prevEntry.first == a.updatedAtMs) {
+                    prevEntry.second
+                } else {
+                    p - targetP
                 }
-            }
-            if (targetP <= 0.0) continue
+                lastDiffPerAlert[a.id] = a.updatedAtMs to currDiff
 
-            val d1 = p - targetP
-            val d2 = price - targetP
-            val crossed = d1 != 0.0 && (d1 < 0 != d2 < 0 || d2 == 0.0)
-            if (crossed) {
-                db.dao().markFired(a.id, now)
-                val m = marketOf(a.symbol)
-                val title = if (isVwap) "Price Reached VWAP" else "Price Crossed Target"
-                val desc = if (isVwap) "Live price reached dynamic VWAP ($${fmtPrice(m, targetP)})" else "Live price crossed $${fmtPrice(m, targetP)}"
-                fireAlarm(
-                    a = a,
-                    price = price,
-                    triggerTitle = title,
-                    triggerDesc = desc
-                )
+                val crossed = (prevDiff > 0.0 && currDiff <= 0.0) || (prevDiff < 0.0 && currDiff >= 0.0)
+                val touchedVwap = isVwap &&
+                    abs(prevDiff) > targetP * 0.0005 &&
+                    abs(currDiff) <= targetP * 0.0002
+
+                if (crossed || touchedVwap) {
+                    db.dao().markFired(a.id, now)
+                    val m = marketOf(a.symbol)
+                    val title = if (isVwap) "Price Touched VWAP" else "Price Crossed Target"
+                    val desc = if (isVwap) {
+                        "Live price reached dynamic VWAP ($${fmtPrice(m, targetP)})"
+                    } else {
+                        "Live price crossed $${fmtPrice(m, targetP)}"
+                    }
+                    fireAlarm(
+                        a = a,
+                        price = price,
+                        resolvedTarget = targetP,
+                        isVwap = isVwap,
+                        triggerTitle = title,
+                        triggerDesc = desc
+                    )
+                }
             }
         }
     }
@@ -276,18 +385,20 @@ class PriceMonitorService : LifecycleService() {
     private fun fireAlarm(
         a: Alert,
         price: Double,
+        resolvedTarget: Double = a.targetPrice,
+        isVwap: Boolean = a.targetPrice <= 0.0,
         triggerTitle: String? = null,
         triggerDesc: String? = null
     ) {
         ensureAlertChannel(this)
-        val target = a.targetPrice
         val m = marketOf(a.symbol)
         val full = Intent(this, AlarmActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra("alertId", a.id)
             putExtra("oneShot", a.oneShot)
             putExtra("symbol", m.id)
-            putExtra("target", target)
+            putExtra("target", resolvedTarget)
+            putExtra("isVwap", isVwap)
             putExtra("price", price)
             putExtra("ringtone", a.ringtoneUri)
             putExtra("alertType", a.alertType)
@@ -306,7 +417,7 @@ class PriceMonitorService : LifecycleService() {
         val notifTitle = if (triggerTitle != null) {
             "${m.id} • $triggerTitle"
         } else {
-            "${m.id} crossed $${fmtPrice(m, target)}"
+            "${m.id} crossed $${fmtPrice(m, resolvedTarget)}"
         }
 
         val notifText = if (triggerDesc != null) {
@@ -332,7 +443,7 @@ class PriceMonitorService : LifecycleService() {
         runCatching { startActivity(full) }
     }
 
-    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         return START_STICKY
     }
@@ -342,6 +453,8 @@ class PriceMonitorService : LifecycleService() {
         watchJob?.cancel()
         pollJob?.cancel()
         candleJob?.cancel()
+        vwapJob?.cancel()
+        syncJob?.cancel()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }
