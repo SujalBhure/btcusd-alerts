@@ -94,6 +94,7 @@ import com.btcusd.alerts.data.SyncManager
 import com.btcusd.alerts.data.TradeProvider
 import com.btcusd.alerts.data.TriggerDetector
 import com.btcusd.alerts.data.UpdateChecker
+import com.btcusd.alerts.data.WebhookAlertClient
 import com.btcusd.alerts.data.fmtPrice
 import com.btcusd.alerts.data.marketOf
 import com.btcusd.alerts.ui.AppTheme
@@ -145,6 +146,8 @@ private fun Home(db: AlertDb, resumeTick: Int) {
     var showSyncSheet by remember { mutableStateOf(false) }
     var showTradeApiSheet by remember { mutableStateOf(false) }
     var tradeApiStatus by remember { mutableStateOf(BybitTradeSync.getStatus(ctx)) }
+    var showWebhookSheet by remember { mutableStateOf(false) }
+    var webhookStatus by remember { mutableStateOf(WebhookAlertClient.getLastStatus(ctx)) }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
 
     // In-app update state
@@ -308,6 +311,45 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                         maxLines = 1
                     )
                 }
+            }
+            val webhookEnabled = WebhookAlertClient.isEnabled(ctx)
+            val webhookDisplayUrl = WebhookAlertClient.displayWebhookPostUrl(WebhookAlertClient.getTarget(ctx))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 8.dp)
+                    .background(if (webhookEnabled) Color(0xFF121E2D) else Color(0xFF14181D), RoundedCornerShape(12.dp))
+                    .border(1.dp, if (webhookEnabled) Color(0xFF2962FF) else Color.Transparent, RoundedCornerShape(12.dp))
+                    .clickable { showWebhookSheet = true }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "📡 Chart Webhook Alerts",
+                        color = if (webhookEnabled) Color(0xFF82B1FF) else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        if (webhookEnabled && webhookDisplayUrl.isNotEmpty()) {
+                            "$webhookStatus • $webhookDisplayUrl"
+                        } else {
+                            "Set alerts on chart (tp1, target, sl, entry) → auto ring"
+                        },
+                        color = if (webhookEnabled) Color(0xFFBBDEFB) else Color(0xFF9E9E9E),
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    if (webhookEnabled) "ON" else "SETUP",
+                    color = if (webhookEnabled) Color(0xFF0ECB81) else Color(0xFFF7A600),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
             LazyColumn(Modifier.weight(1f)) {
                 items(MARKETS, key = { it.id }) { m ->
@@ -552,6 +594,19 @@ private fun Home(db: AlertDb, resumeTick: Int) {
                 TradeApiSheet(
                     onStatusUpdated = { tradeApiStatus = it },
                     onDismiss = { showTradeApiSheet = false }
+                )
+            }
+        }
+        if (showWebhookSheet) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showWebhookSheet = false },
+                sheetState = sheetState,
+                containerColor = Color(0xFF14181D)
+            ) {
+                WebhookAlertsSheet(
+                    onStatusUpdated = { webhookStatus = it },
+                    onDismiss = { showWebhookSheet = false }
                 )
             }
         }
@@ -2357,6 +2412,188 @@ private fun TradeApiSheet(
                             onDismiss()
                         }
                     }
+                },
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF7A600), contentColor = Color.Black)
+            ) {
+                Text("Save & Close", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun WebhookAlertsSheet(
+    onStatusUpdated: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var enabled by remember { mutableStateOf(WebhookAlertClient.isEnabled(ctx)) }
+    var target by remember { mutableStateOf(WebhookAlertClient.ensureDefaultTopic(ctx)) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
+
+    val fullWebhookUrl = WebhookAlertClient.displayWebhookPostUrl(target)
+    val lastMsg = remember { WebhookAlertClient.getLastMessage(ctx) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Chart Webhook Alerts", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Set alerts directly on your chart (Pravex / TradingView) and ring by message type.",
+                    color = Color(0xFF9E9E9E),
+                    fontSize = 12.sp
+                )
+            }
+            Switch(checked = enabled, onCheckedChange = { enabled = it })
+        }
+
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = target,
+                onValueChange = {
+                    target = it
+                    copied = false
+                },
+                label = { Text("Secret ntfy Topic or Webhook URL") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = {
+                    target = WebhookAlertClient.generateNewTopic()
+                    copied = false
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp)
+            ) {
+                Text("New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        if (fullWebhookUrl.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF1E2329), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "Paste this URL into Pravex / TradingView Webhook:",
+                    color = Color(0xFF9E9E9E),
+                    fontSize = 11.sp
+                )
+                Text(
+                    fullWebhookUrl,
+                    color = Color(0xFF82B1FF),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Button(
+                    onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Webhook URL", fullWebhookUrl))
+                        copied = true
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (copied) Color(0xFF0ECB81) else Color(0xFF2962FF),
+                        contentColor = if (copied) Color.Black else Color.White
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text(if (copied) "✓ Copied URL" else "Copy Webhook URL", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF181C22), RoundedCornerShape(10.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text("Message Type → Ringtone Mapping", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Text("• target, tp, tp1, tp2, take profit → TP Ringtone", color = Color(0xFF0ECB81), fontSize = 11.sp)
+            Text("• sl, stop loss, stop → SL Ringtone", color = Color(0xFFF6465D), fontSize = 11.sp)
+            Text("• entry, enter → ENTRY Ringtone", color = Color(0xFF82B1FF), fontSize = 11.sp)
+            Text("• Anything else → LEVEL Ringtone", color = Color(0xFFF7A600), fontSize = 11.sp)
+            Text(
+                "If a type has no custom ringtone set, it automatically uses your Universal Ringtone.",
+                color = Color(0xFF9E9E9E),
+                fontSize = 11.sp
+            )
+        }
+
+        if (lastMsg.isNotEmpty()) {
+            Text("Last received: $lastMsg", color = Color(0xFF9E9E9E), fontSize = 11.sp)
+        }
+
+        testResult?.let { msg ->
+            Text(
+                msg,
+                color = if (msg.startsWith("✓")) Color(0xFF0ECB81) else Color(0xFFF6465D),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = {
+                    if (testing) return@Button
+                    testing = true
+                    testResult = null
+                    WebhookAlertClient.saveSettings(ctx, enabled = true, target = target)
+                    enabled = true
+                    scope.launch(Dispatchers.IO) {
+                        val res = WebhookAlertClient.sendTestWebhook(ctx)
+                        withContext(Dispatchers.Main) {
+                            testing = false
+                            testResult = res.fold(
+                                onSuccess = { "✓ Test webhook sent! Alarm will ring in ~3s." },
+                                onFailure = { err -> "Failed: ${err.message}" }
+                            )
+                            onStatusUpdated(WebhookAlertClient.getLastStatus(ctx))
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1f).height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White)
+            ) {
+                Text(if (testing) "Sending…" else "Send Test (TP)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+            Button(
+                onClick = {
+                    WebhookAlertClient.saveSettings(ctx, enabled = enabled, target = target)
+                    onStatusUpdated(WebhookAlertClient.getLastStatus(ctx))
+                    onDismiss()
                 },
                 modifier = Modifier.weight(1f).height(46.dp),
                 shape = RoundedCornerShape(12.dp),

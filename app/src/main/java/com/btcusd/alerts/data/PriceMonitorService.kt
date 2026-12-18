@@ -43,6 +43,7 @@ class PriceMonitorService : LifecycleService() {
     private var vwapJob: Job? = null
     private var syncJob: Job? = null
     private var tradeSyncJob: Job? = null
+    private var webhookJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val tickMutex = Mutex()
@@ -70,6 +71,7 @@ class PriceMonitorService : LifecycleService() {
         startCandleWatcher()
         startSyncLoop()
         startBybitTradeSyncLoop()
+        startWebhookAlertLoop()
     }
 
     private fun persistentNotification(): Notification {
@@ -209,6 +211,31 @@ class PriceMonitorService : LifecycleService() {
                     delay(6_000)
                 } else {
                     delay(10_000)
+                }
+            }
+        }
+    }
+
+    private fun startWebhookAlertLoop() {
+        webhookJob?.cancel()
+        webhookJob = lifecycleScope.launch {
+            delay(1500)
+            while (isActive) {
+                if (WebhookAlertClient.isEnabled(this@PriceMonitorService)) {
+                    val events = runCatching {
+                        WebhookAlertClient.pollNewAlerts(this@PriceMonitorService)
+                    }.getOrDefault(emptyList())
+                    for (ev in events) {
+                        val livePrice = if (ev.price > 0.0) {
+                            ev.price
+                        } else {
+                            tickMutex.withLock { prev[ev.symbol] } ?: 0.0
+                        }
+                        fireWebhookAlarm(ev, livePrice)
+                    }
+                    delay(3_000)
+                } else {
+                    delay(8_000)
                 }
             }
         }
@@ -460,6 +487,54 @@ class PriceMonitorService : LifecycleService() {
         runCatching { startActivity(full) }
     }
 
+    private fun fireWebhookAlarm(
+        event: WebhookAlertClient.WebhookAlertEvent,
+        resolvedPrice: Double
+    ) {
+        ensureAlertChannel(this)
+        val m = marketOf(event.symbol)
+        val notifId = 100_000 + ((event.id.hashCode() and 0x7FFF) % 50_000)
+        val title = "Chart Webhook • ${event.alertType}"
+        val desc = event.rawMessage
+
+        val full = Intent(this, AlarmActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("alertId", 0L)
+            putExtra("oneShot", true)
+            putExtra("isWebhook", true)
+            putExtra("symbol", m.id)
+            putExtra("target", resolvedPrice)
+            putExtra("isVwap", false)
+            putExtra("price", resolvedPrice)
+            putExtra("ringtone", null as String?)
+            putExtra("alertType", event.alertType)
+            putExtra("triggerTitle", title)
+            putExtra("triggerDesc", desc)
+        }
+        val pi = PendingIntent.getActivity(
+            this, notifId, full,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val sound = SoundSettings.resolveEffectiveUri(this, null, event.alertType)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+
+        val priceSuffix = if (resolvedPrice > 0.0) " • $${fmtPrice(m, resolvedPrice)}" else ""
+        val notif = NotificationCompat.Builder(this, ALERT_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("${m.id} • $title")
+            .setContentText("$desc$priceSuffix")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setFullScreenIntent(pi, true)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setSound(sound)
+            .setVibrate(longArrayOf(0, 500, 250, 500))
+            .build()
+        getSystemService(NotificationManager::class.java).notify(notifId, notif)
+        runCatching { startActivity(full) }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         return START_STICKY
@@ -473,6 +548,7 @@ class PriceMonitorService : LifecycleService() {
         vwapJob?.cancel()
         syncJob?.cancel()
         tradeSyncJob?.cancel()
+        webhookJob?.cancel()
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         super.onDestroy()
     }

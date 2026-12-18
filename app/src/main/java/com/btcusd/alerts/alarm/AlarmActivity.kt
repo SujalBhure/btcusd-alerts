@@ -77,6 +77,7 @@ class AlarmActivity : ComponentActivity() {
         val triggerTitle = intent.getStringExtra("triggerTitle")
         val triggerDesc = intent.getStringExtra("triggerDesc")
         val isTest = intent.getBooleanExtra("test", false)
+        val isWebhook = intent.getBooleanExtra("isWebhook", false)
         val up = price >= target
 
         RingtonePlayer.start(
@@ -147,9 +148,9 @@ class AlarmActivity : ComponentActivity() {
 
                     Spacer(Modifier.height(16.dp))
                     Text(
-                        "$${fmtPrice(m, price)}",
+                        if (isWebhook && price <= 0.0) "WEBHOOK ALERT" else "$${fmtPrice(m, price)}",
                         color = Color.White,
-                        fontSize = 38.sp,
+                        fontSize = if (isWebhook && price <= 0.0) 30.sp else 38.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(Modifier.height(8.dp))
@@ -164,6 +165,8 @@ class AlarmActivity : ComponentActivity() {
                         )
                         Spacer(Modifier.height(4.dp))
                         val targetDisplay = when {
+                            isWebhook && target > 0.0 -> "Chart Alert • $${fmtPrice(m, target)}"
+                            isWebhook -> "Chart Webhook Alert"
                             isVwap && target > 0.0 -> "Dynamic VWAP: $${fmtPrice(m, target)}"
                             target > 0.0 -> "Level target: $${fmtPrice(m, target)}"
                             else -> "Dynamic Session VWAP"
@@ -220,37 +223,39 @@ class AlarmActivity : ComponentActivity() {
 
                     Spacer(Modifier.height(24.dp))
 
-                    // Snooze duration selector
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Snooze duration:", color = Color(0xFF9E9E9E), fontSize = 13.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(5, 15, 30, 60).forEach { mins ->
-                                val selected = snoozeMins == mins
-                                Box(
-                                    modifier = Modifier
-                                        .background(
-                                            if (selected) Color(0xFFF7A600) else Color(0xFF1E2329),
-                                            RoundedCornerShape(12.dp)
+                    if (!isWebhook) {
+                        // Snooze duration selector
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Snooze duration:", color = Color(0xFF9E9E9E), fontSize = 13.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(5, 15, 30, 60).forEach { mins ->
+                                    val selected = snoozeMins == mins
+                                    Box(
+                                        modifier = Modifier
+                                            .background(
+                                                if (selected) Color(0xFFF7A600) else Color(0xFF1E2329),
+                                                RoundedCornerShape(12.dp)
+                                            )
+                                            .clickable { snoozeMins = mins }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (mins == 60) "1h" else "${mins}m",
+                                            color = if (selected) Color.Black else Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                         )
-                                        .clickable { snoozeMins = mins }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = if (mins == 60) "1h" else "${mins}m",
-                                        color = if (selected) Color.Black else Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                    )
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(16.dp))
+                    }
 
                     // Action buttons: Dismiss / Snooze
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -284,31 +289,33 @@ class AlarmActivity : ComponentActivity() {
                             Text("DISMISS ALARM", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                         }
 
-                        Button(
-                            onClick = {
-                                RingtonePlayer.stop(this@AlarmActivity)
-                                CoroutineScope(Dispatchers.IO).launch {
-                                    runCatching {
-                                        val db = AlertDb.get(appCtx)
-                                        if (!isTest && alertId != 0L) {
-                                            db.dao().snooze(alertId, System.currentTimeMillis() + snoozeMins * 60_000L)
+                        if (!isWebhook) {
+                            Button(
+                                onClick = {
+                                    RingtonePlayer.stop(this@AlarmActivity)
+                                    CoroutineScope(Dispatchers.IO).launch {
+                                        runCatching {
+                                            val db = AlertDb.get(appCtx)
+                                            if (!isTest && alertId != 0L) {
+                                                db.dao().snooze(alertId, System.currentTimeMillis() + snoozeMins * 60_000L)
+                                            }
                                         }
                                     }
-                                }
-                                finish()
-                            },
-                            modifier = Modifier.weight(0.8f).height(54.dp),
-                            shape = RoundedCornerShape(27.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF2A3138),
-                                contentColor = Color.White
-                            )
-                        ) {
-                            Text(
-                                "Snooze ${if (snoozeMins == 60) "1h" else "${snoozeMins}m"}",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                                    finish()
+                                },
+                                modifier = Modifier.weight(0.8f).height(54.dp),
+                                shape = RoundedCornerShape(27.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF2A3138),
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Text(
+                                    "Snooze ${if (snoozeMins == 60) "1h" else "${snoozeMins}m"}",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 }
