@@ -84,11 +84,10 @@ jobs:
           name: ${{ github.ref_name }} BTC Alerts
           fail_on_unmatched_files: false
           body: |
-            ## ${{ github.ref_name }} — BTC & Gold Alert Desk
-            - **Fixed In-App Self-Updates:** Live in-app download progress screen and release-only APK publishing (`com.btcusd.alerts`) so updates always upgrade your existing app and keep all saved alerts intact.
-            - **Local Alert Backup & Restore:** Alerts persist in local database across updates, plus 1-tap JSON Export/Restore backup in Settings.
-            - **Multi-Exchange Auto Trade SL/TP Alerts (No Lock):** Connect read-only API keys for Bybit, Delta Exchange India, Binance Futures, OKX, or a universal Webhook/ntfy topic (MT4/MT5/TradingView/any exchange). Edit price, switch to VWAP, add confirmations, or delete any auto-created alert freely with zero lock.
-            - **Cleaner Entry Confirmations:** Removed the confusing "Any Pattern" trigger; combine specific Pin Bar, Engulfing, and Retest confirmations across multiple timeframes.
+            ## ${{ github.ref_name }} — Chart Webhook Alerts & Ringtone Routing
+            - **Chart Webhook Alerts:** Set alerts directly on your chart (Pravex / TradingView) using your `ntfy.sh` webhook URL — no need to recreate alerts manually on your phone.
+            - **Message-Based Ringtone Routing:** Type `tp` / `tp1` / `tp2` / `target` (TP ringtone), `sl` / `stop loss` (SL ringtone), `entry` (ENTRY ringtone), or any custom text (LEVEL ringtone), with automatic fallback to your Universal Ringtone.
+            - **1-Tap Setup Sheet:** Copy your webhook URL and test delivery directly from the **Chart Webhook Alerts** bar on the home screen.
           files: |
             app/build/outputs/apk/release/btc-alerts-*.apk
             app/build/outputs/apk/release/app-release.apk
