@@ -1,12 +1,18 @@
 package com.btcusd.alerts.data
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -19,11 +25,13 @@ object WebhookAlertClient {
     private const val PREFS = "btc_webhook_alerts"
     private const val KEY_ENABLED = "enabled"
     private const val KEY_TARGET = "target"
-    private const val KEY_SINCE_SEC = "since_sec"
+    private const val KEY_ENABLED_AT_SEC = "enabled_at_sec"
     private const val KEY_SEEN_IDS = "seen_ids"
     private const val KEY_LAST_STATUS = "last_status"
     private const val KEY_LAST_MESSAGE = "last_message"
+    private const val KEY_RECENT_ALERTS = "recent_alerts"
     private const val MAX_SEEN_IDS = 200
+    private const val MAX_RECENT_ALERTS = 15
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -37,6 +45,15 @@ object WebhookAlertClient {
         val price: Double,
         val rawMessage: String,
         val timeSec: Long
+    )
+
+    data class RecentWebhookEntry(
+        val id: String,
+        val symbol: String,
+        val alertType: String,
+        val price: Double,
+        val message: String,
+        val timeMs: Long
     )
 
     // ---- Settings ----
@@ -53,10 +70,40 @@ object WebhookAlertClient {
     fun getLastMessage(ctx: Context): String =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_LAST_MESSAGE, "") ?: ""
 
+    fun getRecentAlerts(ctx: Context): List<RecentWebhookEntry> {
+        val raw = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_RECENT_ALERTS, "[]") ?: "[]"
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        RecentWebhookEntry(
+                            id = o.optString("id"),
+                            symbol = o.optString("symbol", "BTCUSD"),
+                            alertType = o.optString("alertType", "LEVEL"),
+                            price = o.optDouble("price", 0.0),
+                            message = o.optString("message", ""),
+                            timeMs = o.optLong("timeMs", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun clearRecentAlerts(ctx: Context) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_RECENT_ALERTS)
+            .remove(KEY_LAST_MESSAGE)
+            .apply()
+    }
+
     fun ensureDefaultTopic(ctx: Context): String {
         val existing = getTarget(ctx).trim()
         if (existing.isNotEmpty()) return existing
-        val generated = "btcalerts-${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val generated = generateNewTopic()
         saveSettings(ctx, enabled = isEnabled(ctx), target = generated)
         return generated
     }
@@ -73,10 +120,9 @@ object WebhookAlertClient {
             .putBoolean(KEY_ENABLED, enabled)
             .putString(KEY_TARGET, trimmed)
 
-        // When enabling fresh or switching topic, start listening from "now" so old messages don't ring.
         if (enabled && (!prevEnabled || prevTarget != trimmed)) {
             val nowSec = System.currentTimeMillis() / 1000L
-            editor.putLong(KEY_SINCE_SEC, nowSec)
+            editor.putLong(KEY_ENABLED_AT_SEC, nowSec)
             editor.putString(KEY_LAST_STATUS, "Listening...")
         } else if (!enabled) {
             editor.putString(KEY_LAST_STATUS, "Off")
@@ -97,7 +143,7 @@ object WebhookAlertClient {
         return "https://ntfy.sh/$cleanTopic"
     }
 
-    internal fun buildPollUrl(target: String, sinceSec: Long, baseUrlOverride: String? = null): String {
+    internal fun buildPollUrl(target: String, sinceParam: String = "10m", baseUrlOverride: String? = null): String {
         val t = target.trim()
         require(t.isNotEmpty()) { "Enter webhook topic or URL" }
         val postUrl = if (t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)) {
@@ -107,80 +153,126 @@ object WebhookAlertClient {
             val base = (baseUrlOverride ?: "https://ntfy.sh").trimEnd('/')
             "$base/${URLEncoder.encode(cleanTopic, "UTF-8")}"
         }
-        val sinceParam = if (sinceSec > 0L) sinceSec.toString() else "1m"
         return "$postUrl/json?poll=1&since=$sinceParam"
     }
 
-    // ---- Polling & Sending ----
+    // ---- Polling & Sending (always off Main thread) ----
 
-    fun pollNewAlerts(ctx: Context, baseUrlOverride: String? = null): List<WebhookAlertEvent> {
+    suspend fun pollNewAlerts(
+        ctx: Context,
+        baseUrlOverride: String? = null
+    ): List<WebhookAlertEvent> = withContext(Dispatchers.IO) {
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_ENABLED, false)) return emptyList()
+        if (!prefs.getBoolean(KEY_ENABLED, false)) return@withContext emptyList()
         val target = prefs.getString(KEY_TARGET, "")?.trim().orEmpty()
-        if (target.isEmpty()) return emptyList()
+        if (target.isEmpty()) return@withContext emptyList()
 
-        val sinceSec = prefs.getLong(KEY_SINCE_SEC, System.currentTimeMillis() / 1000L)
-        val url = buildPollUrl(target, sinceSec, baseUrlOverride)
-
+        val url = buildPollUrl(target, sinceParam = "10m", baseUrlOverride = baseUrlOverride)
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/x-ndjson, application/json")
+            .header("User-Agent", "BTCAlertsAndroid/1.0")
             .build()
 
         val rawBody = runCatching {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     prefs.edit().putString(KEY_LAST_STATUS, "HTTP ${resp.code}").apply()
-                    return emptyList()
+                    return@withContext emptyList()
                 }
                 resp.body?.string().orEmpty()
             }
         }.getOrElse { err ->
-            prefs.edit().putString(KEY_LAST_STATUS, "Net error: ${err.message?.take(30) ?: "offline"}").apply()
-            return emptyList()
+            val msg = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
+            prefs.edit().putString(KEY_LAST_STATUS, "Net error: ${msg.take(30)}").apply()
+            return@withContext emptyList()
         }
 
         val seenRaw = prefs.getString(KEY_SEEN_IDS, "") ?: ""
         val seenList = seenRaw.split(",").filter { it.isNotEmpty() }.toMutableList()
         val seenSet = seenList.toMutableSet()
+        // Allow 120s tolerance for phone vs ntfy.sh clock skew so fresh alerts right after enabling are never dropped.
+        val enabledAtSec = prefs.getLong(KEY_ENABLED_AT_SEC, 0L)
+        val minAcceptTimeSec = if (enabledAtSec > 0L) (enabledAtSec - 120L).coerceAtLeast(0L) else 0L
 
         val parsed = parseNtfyNdjson(rawBody)
         val newEvents = mutableListOf<WebhookAlertEvent>()
-        var maxTimeSec = sinceSec
 
         for (ev in parsed) {
-            if (ev.timeSec > maxTimeSec) maxTimeSec = ev.timeSec
             if (ev.id in seenSet) continue
             seenSet.add(ev.id)
             seenList.add(ev.id)
+            if (minAcceptTimeSec > 0L && ev.timeSec > 0L && ev.timeSec < minAcceptTimeSec) {
+                continue
+            }
             newEvents.add(ev)
         }
 
         val editor = prefs.edit()
-        if (newEvents.isNotEmpty()) {
-            val trimmedSeen = if (seenList.size > MAX_SEEN_IDS) {
-                seenList.takeLast(MAX_SEEN_IDS)
-            } else {
-                seenList
-            }
+        val trimmedSeen = if (seenList.size > MAX_SEEN_IDS) seenList.takeLast(MAX_SEEN_IDS) else seenList
+        if (seenList.isNotEmpty()) {
             editor.putString(KEY_SEEN_IDS, trimmedSeen.joinToString(","))
-            editor.putLong(KEY_SINCE_SEC, (maxTimeSec - 2L).coerceAtLeast(0L))
+        }
+
+        if (newEvents.isNotEmpty()) {
             val last = newEvents.last()
             editor.putString(KEY_LAST_STATUS, "Last: ${last.alertType} (${last.symbol})")
             editor.putString(KEY_LAST_MESSAGE, last.rawMessage.take(80))
+            saveRecentAlertsLocked(prefs, editor, newEvents)
         } else {
-            editor.putString(KEY_LAST_STATUS, "Listening")
+            val curStatus = prefs.getString(KEY_LAST_STATUS, "") ?: ""
+            if (curStatus.isEmpty() || curStatus == "Off" || curStatus == "Listening..." || curStatus.startsWith("Net error") || curStatus.startsWith("HTTP ")) {
+                editor.putString(KEY_LAST_STATUS, "Listening")
+            }
         }
         editor.apply()
 
-        return newEvents
+        newEvents
     }
 
-    fun sendTestWebhook(ctx: Context, message: String = "BTCUSD.P Crosses 95,000.00 tp1"): Result<Unit> =
+    private fun saveRecentAlertsLocked(
+        prefs: android.content.SharedPreferences,
+        editor: android.content.SharedPreferences.Editor,
+        newEvents: List<WebhookAlertEvent>
+    ) {
+        val existing = runCatching {
+            JSONArray(prefs.getString(KEY_RECENT_ALERTS, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+
+        val combined = mutableListOf<JSONObject>()
+        for (ev in newEvents.reversed()) {
+            combined += JSONObject().apply {
+                put("id", ev.id)
+                put("symbol", ev.symbol)
+                put("alertType", ev.alertType)
+                put("price", ev.price)
+                put("message", ev.rawMessage.take(120))
+                put("timeMs", if (ev.timeSec > 0L) ev.timeSec * 1000L else System.currentTimeMillis())
+            }
+        }
+        for (i in 0 until existing.length()) {
+            val o = existing.optJSONObject(i) ?: continue
+            if (combined.size >= MAX_RECENT_ALERTS) break
+            combined += o
+        }
+        val out = JSONArray()
+        combined.take(MAX_RECENT_ALERTS).forEach { out.put(it) }
+        editor.putString(KEY_RECENT_ALERTS, out.toString())
+    }
+
+    suspend fun sendTestWebhook(
+        ctx: Context,
+        message: String = "BTCUSD.P Crosses 95,000.00 tp1",
+        baseUrlOverride: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val target = getTarget(ctx).trim()
             require(target.isNotEmpty()) { "Enter a webhook topic or URL first" }
-            val postUrl = displayWebhookPostUrl(target)
+            val postUrl = if (baseUrlOverride != null && !target.startsWith("http", ignoreCase = true)) {
+                "${baseUrlOverride.trimEnd('/')}/${URLEncoder.encode(target.trimStart('/'), "UTF-8")}"
+            } else {
+                displayWebhookPostUrl(target)
+            }
             val req = Request.Builder()
                 .url(postUrl)
                 .post(message.toRequestBody("text/plain; charset=utf-8".toMediaType()))
@@ -191,6 +283,12 @@ object WebhookAlertClient {
                 }
             }
         }
+    }
+
+    fun formatTime(timeMs: Long): String {
+        if (timeMs <= 0L) return ""
+        return SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timeMs))
+    }
 
     // ---- Parsing & Classification ----
 
@@ -299,12 +397,10 @@ object WebhookAlertClient {
     }
 
     internal fun extractPrice(text: String): Double {
-        // Match standalone numbers (with optional comma thousands separators and decimals),
-        // avoiding numbers attached to letters like "tp1" or "sl2".
         val numRegex = Regex("""(?<![a-zA-Z0-9.])\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![a-zA-Z0-9.])|(?<![a-zA-Z0-9.])\d+(?:\.\d+)?(?![a-zA-Z0-9.])""")
         val candidates = numRegex.findAll(text)
             .mapNotNull { m -> m.value.replace(",", "").toDoubleOrNull() }
-            .filter { it >= 10.0 } // ignore tiny integers like "1" or "2"
+            .filter { it >= 10.0 }
             .toList()
         return candidates.lastOrNull() ?: 0.0
     }

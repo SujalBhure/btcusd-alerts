@@ -13,8 +13,8 @@ android {
         applicationId = "com.btcusd.alerts"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "0.11.0"
+        versionCode = 17
+        versionName = "0.11.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {

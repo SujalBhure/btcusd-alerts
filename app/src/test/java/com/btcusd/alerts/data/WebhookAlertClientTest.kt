@@ -100,12 +100,12 @@ class WebhookAlertClientTest {
             WebhookAlertClient.displayWebhookPostUrl("my-topic")
         )
         assertEquals(
-            "https://ntfy.sh/my-topic/json?poll=1&since=1700000000",
-            WebhookAlertClient.buildPollUrl("my-topic", 1700000000L)
+            "https://ntfy.sh/my-topic/json?poll=1&since=10m",
+            WebhookAlertClient.buildPollUrl("my-topic")
         )
         assertEquals(
-            "https://ntfy.example.com/custom/json?poll=1&since=1700000000",
-            WebhookAlertClient.buildPollUrl("https://ntfy.example.com/custom", 1700000000L)
+            "https://ntfy.example.com/custom/json?poll=1&since=10m",
+            WebhookAlertClient.buildPollUrl("https://ntfy.example.com/custom")
         )
     }
 }

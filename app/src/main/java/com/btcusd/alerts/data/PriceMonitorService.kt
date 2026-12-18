@@ -14,12 +14,14 @@ import androidx.lifecycle.lifecycleScope
 import com.btcusd.alerts.MainActivity
 import com.btcusd.alerts.alarm.AlarmActivity
 import com.btcusd.alerts.alarm.SoundSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -48,6 +50,7 @@ class PriceMonitorService : LifecycleService() {
 
     private val tickMutex = Mutex()
     private val candleMutex = Mutex()
+    private val webhookMutex = Mutex()
 
     private val prev = mutableMapOf<String, Double>()
     private val lastTick = mutableMapOf<String, Long>()
@@ -219,23 +222,32 @@ class PriceMonitorService : LifecycleService() {
     private fun startWebhookAlertLoop() {
         webhookJob?.cancel()
         webhookJob = lifecycleScope.launch {
-            delay(1500)
+            delay(500)
             while (isActive) {
                 if (WebhookAlertClient.isEnabled(this@PriceMonitorService)) {
-                    val events = runCatching {
-                        WebhookAlertClient.pollNewAlerts(this@PriceMonitorService)
-                    }.getOrDefault(emptyList())
-                    for (ev in events) {
-                        val livePrice = if (ev.price > 0.0) {
-                            ev.price
-                        } else {
-                            tickMutex.withLock { prev[ev.symbol] } ?: 0.0
-                        }
-                        fireWebhookAlarm(ev, livePrice)
-                    }
-                    delay(3_000)
+                    pollWebhookOnce()
+                    delay(2_500)
                 } else {
-                    delay(8_000)
+                    delay(2_000)
+                }
+            }
+        }
+    }
+
+    private suspend fun pollWebhookOnce() {
+        webhookMutex.withLock {
+            if (!WebhookAlertClient.isEnabled(this@PriceMonitorService)) return
+            val events = runCatching {
+                WebhookAlertClient.pollNewAlerts(this@PriceMonitorService)
+            }.getOrDefault(emptyList())
+            for (ev in events) {
+                val livePrice = if (ev.price > 0.0) {
+                    ev.price
+                } else {
+                    tickMutex.withLock { prev[ev.symbol] } ?: 0.0
+                }
+                withContext(Dispatchers.Main) {
+                    fireWebhookAlarm(ev, livePrice)
                 }
             }
         }
@@ -537,6 +549,9 @@ class PriceMonitorService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        if (intent?.action == ACTION_POLL_WEBHOOK) {
+            lifecycleScope.launch { pollWebhookOnce() }
+        }
         return START_STICKY
     }
 
@@ -555,6 +570,15 @@ class PriceMonitorService : LifecycleService() {
 
     companion object {
         const val ALERT_CHANNEL = "btc_alerts"
+        const val ACTION_POLL_WEBHOOK = "com.btcusd.alerts.ACTION_POLL_WEBHOOK"
+
+        fun triggerWebhookPoll(ctx: android.content.Context) {
+            val svc = Intent(ctx, PriceMonitorService::class.java).setAction(ACTION_POLL_WEBHOOK)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc) else ctx.startService(svc)
+            }
+        }
+
         fun ensureAlertChannel(ctx: android.content.Context) {
             if (Build.VERSION.SDK_INT >= 26) {
                 ctx.getSystemService(NotificationManager::class.java).createNotificationChannel(

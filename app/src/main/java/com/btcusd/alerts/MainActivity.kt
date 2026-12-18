@@ -214,6 +214,14 @@ private fun Home(db: AlertDb, resumeTick: Int) {
             UpdateChecker.launchInstaller(ctx, pendingApk)
         }
         tradeApiStatus = BybitTradeSync.getStatus(ctx)
+        webhookStatus = WebhookAlertClient.getLastStatus(ctx)
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            webhookStatus = WebhookAlertClient.getLastStatus(ctx)
+            delay(3_000)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -2437,9 +2445,18 @@ private fun WebhookAlertsSheet(
     var testResult by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
+    var recentAlerts by remember { mutableStateOf(WebhookAlertClient.getRecentAlerts(ctx)) }
+    var liveStatus by remember { mutableStateOf(WebhookAlertClient.getLastStatus(ctx)) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            recentAlerts = WebhookAlertClient.getRecentAlerts(ctx)
+            liveStatus = WebhookAlertClient.getLastStatus(ctx)
+            delay(2_000)
+        }
+    }
 
     val fullWebhookUrl = WebhookAlertClient.displayWebhookPostUrl(target)
-    val lastMsg = remember { WebhookAlertClient.getLastMessage(ctx) }
 
     Column(
         modifier = Modifier
@@ -2458,13 +2475,33 @@ private fun WebhookAlertsSheet(
             Column(Modifier.weight(1f)) {
                 Text("Chart Webhook Alerts", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    "Set alerts directly on your chart (Pravex / TradingView) and ring by message type.",
+                    "Chart alerts stay on Pravex/TradingView and ring here automatically as soon as they trigger.",
                     color = Color(0xFF9E9E9E),
                     fontSize = 12.sp
                 )
             }
-            Switch(checked = enabled, onCheckedChange = { enabled = it })
+            Switch(
+                checked = enabled,
+                onCheckedChange = { next ->
+                    enabled = next
+                    WebhookAlertClient.saveSettings(ctx, enabled = next, target = target)
+                    liveStatus = WebhookAlertClient.getLastStatus(ctx)
+                    onStatusUpdated(liveStatus)
+                    if (next) PriceMonitorService.triggerWebhookPoll(ctx)
+                }
+            )
         }
+
+        Text(
+            "Status: $liveStatus",
+            color = when {
+                liveStatus.startsWith("Last:") || liveStatus.startsWith("Listening") -> Color(0xFF0ECB81)
+                liveStatus.startsWith("Net error") || liveStatus.startsWith("HTTP ") -> Color(0xFFF6465D)
+                else -> Color(0xFF9E9E9E)
+            },
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
 
         Row(
             Modifier.fillMaxWidth(),
@@ -2485,6 +2522,12 @@ private fun WebhookAlertsSheet(
                 onClick = {
                     target = WebhookAlertClient.generateNewTopic()
                     copied = false
+                    if (enabled) {
+                        WebhookAlertClient.saveSettings(ctx, enabled = true, target = target)
+                        liveStatus = WebhookAlertClient.getLastStatus(ctx)
+                        onStatusUpdated(liveStatus)
+                        PriceMonitorService.triggerWebhookPoll(ctx)
+                    }
                 },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2A3138), contentColor = Color.White),
@@ -2550,8 +2593,57 @@ private fun WebhookAlertsSheet(
             )
         }
 
-        if (lastMsg.isNotEmpty()) {
-            Text("Last received: $lastMsg", color = Color(0xFF9E9E9E), fontSize = 11.sp)
+        if (recentAlerts.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF181C22), RoundedCornerShape(10.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Recent Triggered Webhooks", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Clear",
+                        color = Color(0xFF9E9E9E),
+                        fontSize = 11.sp,
+                        modifier = Modifier.clickable {
+                            WebhookAlertClient.clearRecentAlerts(ctx)
+                            recentAlerts = emptyList()
+                        }
+                    )
+                }
+                recentAlerts.take(5).forEach { item ->
+                    val badgeColor = when (item.alertType) {
+                        "TP" -> Color(0xFF0ECB81)
+                        "SL" -> Color(0xFFF6465D)
+                        "ENTRY" -> Color(0xFF82B1FF)
+                        else -> Color(0xFFF7A600)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "[${item.alertType}] ${item.symbol}: ${item.message}",
+                            color = badgeColor,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            WebhookAlertClient.formatTime(item.timeMs),
+                            color = Color(0xFF9E9E9E),
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
         }
 
         testResult?.let { msg ->
@@ -2571,16 +2663,18 @@ private fun WebhookAlertsSheet(
                     testResult = null
                     WebhookAlertClient.saveSettings(ctx, enabled = true, target = target)
                     enabled = true
-                    scope.launch(Dispatchers.IO) {
+                    scope.launch {
                         val res = WebhookAlertClient.sendTestWebhook(ctx)
-                        withContext(Dispatchers.Main) {
-                            testing = false
-                            testResult = res.fold(
-                                onSuccess = { "✓ Test webhook sent! Alarm will ring in ~3s." },
-                                onFailure = { err -> "Failed: ${err.message}" }
-                            )
-                            onStatusUpdated(WebhookAlertClient.getLastStatus(ctx))
+                        if (res.isSuccess) {
+                            PriceMonitorService.triggerWebhookPoll(ctx)
                         }
+                        testing = false
+                        testResult = res.fold(
+                            onSuccess = { "✓ Test webhook sent! Alarm should ring right now." },
+                            onFailure = { err -> "Failed: ${err.message}" }
+                        )
+                        liveStatus = WebhookAlertClient.getLastStatus(ctx)
+                        onStatusUpdated(liveStatus)
                     }
                 },
                 modifier = Modifier.weight(1f).height(46.dp),
@@ -2592,7 +2686,9 @@ private fun WebhookAlertsSheet(
             Button(
                 onClick = {
                     WebhookAlertClient.saveSettings(ctx, enabled = enabled, target = target)
-                    onStatusUpdated(WebhookAlertClient.getLastStatus(ctx))
+                    val st = WebhookAlertClient.getLastStatus(ctx)
+                    onStatusUpdated(st)
+                    if (enabled) PriceMonitorService.triggerWebhookPoll(ctx)
                     onDismiss()
                 },
                 modifier = Modifier.weight(1f).height(46.dp),
